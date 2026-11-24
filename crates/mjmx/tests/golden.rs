@@ -556,6 +556,17 @@ fn css_class_carousel_matches_mjml_reference() {
 }
 
 #[test]
+fn head_style_order_matches_mjml_reference() {
+    // Rendered with `Math.random` stubbed to 0, so mjml's carousel token is
+    // `0000000000000000` without a hand pin (fixtures/README.md).
+    assert_golden(
+        "head_style_order",
+        fixture!("head_style_order.mjml"),
+        fixture!("head_style_order.html"),
+    );
+}
+
+#[test]
 fn css_class_multi_matches_mjml_reference() {
     assert_golden(
         "css_class_multi",

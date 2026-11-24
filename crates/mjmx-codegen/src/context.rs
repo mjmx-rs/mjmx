@@ -330,7 +330,10 @@ pub struct RenderContext<'a> {
     /// Aggregated head data and the attribute resolver.
     pub semantic: Semantic<'a>,
     media_queries: Vec<MediaQuery>,
+    /// mjml's `headStyle` entries: one per tag, kept once by content.
     styles: Vec<String>,
+    /// mjml's `componentHeadStyle` entries: one per instance, emitted first.
+    component_head_styles: Vec<String>,
     /// Web fonts contributed by a custom component via
     /// [`ComponentCx::add_font`](crate::ComponentCx::add_font). Kept as owned `(name,
     /// href)` pairs rather than the arena-bound [`FontFace`](mjmx_semantic::FontFace) so a
@@ -373,6 +376,7 @@ impl<'a> RenderContext<'a> {
             semantic,
             media_queries: Vec::new(),
             styles: Vec::new(),
+            component_head_styles: Vec::new(),
             custom_fonts: Vec::new(),
             registry: None,
             hamburger_seq: 0,
@@ -480,6 +484,19 @@ impl<'a> RenderContext<'a> {
             return;
         }
         self.styles.push(css);
+    }
+
+    /// Register a per instance component `<style>` body: mjml's `componentHeadStyle`,
+    /// emitted before every [`add_style`](Self::add_style) entry. Not deduped, as
+    /// mjml's array is not.
+    pub(crate) fn add_component_head_style(&mut self, css: impl Into<String>) {
+        self.component_head_styles.push(css.into());
+    }
+
+    /// The registered per instance component styles, in insertion order.
+    #[must_use]
+    pub(crate) fn component_head_styles(&self) -> &[String] {
+        &self.component_head_styles
     }
 
     /// The registered responsive column rules, in insertion order.

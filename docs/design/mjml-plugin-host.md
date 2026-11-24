@@ -516,15 +516,14 @@ analysis (`analysis.rs:78`, `350`, `433`), and the fragment path.
 ### Head and style order
 
 mjml writes `componentsHeadStyle` entries, then `headStyle` values in insertion
-order, into one `<style>` after the media queries. `RenderContext` gains
-`head_styles: IndexMap<String, String>` (tag to css, first insertion wins) and
-`component_head_styles: Vec<String>`. Builtins that emit head CSS move from
-`add_style` to the channel mjml uses for them: `mj-navbar`, `mj-accordion` and
-`mj-image` use `headStyle`; `mj-carousel` uses `componentHeadStyle`. The head
-writer emits `component_head_styles`, then `head_styles`, then the existing
-`styles` vector, which keeps `ComponentCx::add_style` and the other
-contributors, at the position the builtin CSS has today. Goldens and the byte
-check defined in `mjml-plugin-host-m0.md` gate the move. A reply's `HeadOut` merges into the same collections at
+order, into one `<style>` after the media queries. Since milestone 1
+(`mjml-plugin-host-m1.md`), builtins use `component_head_styles` (`mj-carousel`,
+mjml's `componentHeadStyle`) and `styles` (`mj-navbar`, `mj-accordion`,
+`mj-image` and `ComponentCx::add_style`, interleaved in first use order, mjml's
+`headStyle`); the head writer emits `component_head_styles`, then `styles`.
+Milestone 6 adds the keyed `head_styles: IndexMap<String, String>` (tag to css,
+first insertion wins) for plugin head styles, where two different tags can
+register identical CSS. A reply's `HeadOut` merges into the same collections at
 reply time, which keeps instantiation order.
 
 The `head` request is sent from `render_impl` before `ctx.breakpoint` is set
@@ -619,12 +618,12 @@ preprocessing, listed in `docs/plugins.md`.
 | `crates/mjmx-semantic/src/lib.rs`, `src/attributes.rs` | modify: `classes_default`, `split_attributes`, accessors, head tag names |
 | `crates/mjmx-codegen/Cargo.toml` | modify: `plugins` feature; allocator, parser normal; `serde_json`, `indexmap` under the feature |
 | `crates/mjmx-codegen/src/lib.rs` | modify: re-exports behind the feature |
-| `crates/mjmx-codegen/src/context.rs` | modify: `host`, `host_nodes`, `allocator`, `parent`, `section_gutter`, `container_width_exact`, `mj_class_stack`, `host_stack`, `head_styles`, `component_head_styles`, `head_overrides`; `cell_mode` (milestone 0) |
+| `crates/mjmx-codegen/src/context.rs` | modify: `host`, `host_nodes`, `allocator`, `parent`, `section_gutter`, `container_width_exact`, `mj_class_stack`, `host_stack`, `head_styles` (milestone 6), `head_overrides`; `cell_mode` (milestone 0); `component_head_styles` (milestone 1) |
 | `crates/mjmx-codegen/src/render.rs` | modify: `ChildPos`, `writes_parent_cell`, `render_bare` (milestone 0), `is_raw_element(element, ctx)`, host arm, fragment path |
 | `crates/mjmx-codegen/src/host.rs` | create: `HostBridge` and its types, wrapper writer |
 | `crates/mjmx-codegen/src/custom.rs` | modify: `render_children` closure signature |
 | `crates/mjmx-codegen/src/document.rs`, `src/head.rs` | modify: `render_document_with_host`, refusal, head style order, `head` request |
-| `crates/mjmx-codegen/src/components/{text,image,button,divider,spacer,table,social,navbar,carousel,accordion}.rs` | modify: cell mode guard (milestone 0); image, navbar, accordion, carousel head style move |
+| `crates/mjmx-codegen/src/components/{text,image,button,divider,spacer,table,social,navbar,carousel,accordion}.rs` | modify: cell mode guard (milestone 0); carousel head style move (milestone 1) |
 | `crates/mjmx-codegen/src/components/{body,column,hero,section,group,wrapper}.rs` | modify: `ChildPos`, plugin child handling, context save and restore |
 | `crates/mjmx-transformer/src/lib.rs` | modify: ending tags, `IncludeOptions.preprocess` |
 | `crates/mjmx-linter/src/lib.rs`, `src/types.rs` | modify, create: `LintPlugins`, type grammar |
@@ -696,16 +695,16 @@ preprocessing, listed in `docs/plugins.md`.
 Each milestone builds and ships alone; later message fields are stubbed.
 
 0. Cell mode and `render_bare`; see `mjml-plugin-host-m0.md`.
-1. `ChildPos`, `ParentKind`, `section_gutter`, `container_width_exact`,
+1. Component head style order; see `mjml-plugin-host-m1.md`.
+2. `ChildPos`, `ParentKind`, `section_gutter`, `container_width_exact`,
    `mj_class_stack`; container changes for plugin nodes; `parse_with`;
-   `classes_default` and `split_attributes`; head style collections and the
-   builtin moves. Verify: the byte check defined in `mjml-plugin-host-m0.md`;
-   parser and semantic tests.
-2. `mjmx-plugin-host` with process, protocol, `hello`, `render` for leaf
+   `classes_default` and `split_attributes` (parser and semantic tests).
+   `mjmx-plugin-host` with process, protocol, `hello`, `render` for leaf
    plugins; the `plugins` feature, `HostBridge` and the host arm; wrappers from
    the reply; `PluginArgs`; fixtures, generator and harness; `docs/plugins.md`;
    docs reversal. `render` sends `$id: -1` and a full snapshot; `HeadOut` is
-   accepted but only `headStyle` is merged. Verify: `mjml-msobutton` golden;
+   accepted but only `headStyle` is merged, into `styles` through `add_style`.
+   Verify: `mjml-msobutton` golden;
    protocol and host start tests; wasm size unchanged.
 3. `host_nodes`, proxies, `renderNode { id }`. Verify: fidelity point 7.
 4. Allocator threading, `base_offset` and the fragment path; `renderNode {
@@ -715,7 +714,8 @@ Each milestone builds and ships alone; later message fields are stubbed.
    `renderNode { mjml }`, and subclassed builtins resolved from `mjml-core`'s
    `components`. Verify: `mjml-marketo`, `mjml-cm`, `mjml-mailchimp`,
    `mjml-svelte`, `mjml-django-extensions` goldens.
-6. Full `HeadOut`; the `head` request, handlers, `HeadOverrides`; snapshot
+6. Full `HeadOut`; the keyed `head_styles` map; the `head` request, handlers,
+   `HeadOverrides`; snapshot
    accessors; plugin head names in `build_with_fonts`. Verify:
    `mjml-image-hover`, `@ividence/mjml`, `mjml-bar-chart` goldens; fidelity
    point 1.

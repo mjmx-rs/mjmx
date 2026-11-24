@@ -572,3 +572,31 @@ after with `diff -r`; exact in place architecture doc edits, with milestone 1
 reusing the byte check; wasm size of `pkg/web/mjmx_wasm_bg.wasm` before and
 after, 1,024 byte stop threshold; `Frame` test container with observable
 assertions; helper API details, per leaf sources, all four literal splits.
+
+# Milestone 1 plan, round 1
+
+Target: `docs/design/mjml-plugin-host-m1.md`. Milestone 1 was rescoped to one
+standalone fix after a real divergence was found and confirmed against
+`mjml@4.18.0` and `mjml@5.4.0`: mjml emits `componentHeadStyle` (carousel)
+before `headStyle` (navbar, accordion, image); mjmx interleaved them. The rest
+of the old milestone 1 moved to milestone 2 to avoid dead code.
+
+Reviewers: implementation readiness (1 blocker, 4 majors, 8 nits), codebase
+details (1 blocker, 3 majors, 6 nits). Both confirmed the code claims and that
+the regression test fails on `main`.
+
+Blocker: a golden from real mjml cannot match mjmx without editing, because
+mjml stamps carousels with a random token; existing carousel goldens were hand
+pinned. Majors: no render command for the aliased bench packages and async
+mjml 5; fixture source unspecified; two carousel test underspecified; byte
+baseline step easy to miss; architecture doc edits vague, with a contradiction
+over where milestone 2 merges plugin `headStyle`.
+
+## Resolution
+
+Status: resolved, all fixes accepted (auto accept) and applied as round 2.
+`Math.random = () => 0` in the render script yields `0000000000000000`, mjmx's
+first carousel id (verified against `mjml@5.4.0`), so goldens are used unedited;
+exact node commands; exact fixture; specified two carousel test; byte baseline
+as step 0; explicit architecture doc edits; nits applied (no dedup in the new
+list, `pub(crate)` accessor, compat noted, single commit for test and fix).

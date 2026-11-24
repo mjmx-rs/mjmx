@@ -1,0 +1,6 @@
+<mjml><mj-body><mj-section><mj-column>
+  <mj-navbar><mj-navbar-link href="https://x.test">n</mj-navbar-link></mj-navbar>
+  <mj-accordion><mj-accordion-element><mj-accordion-title>t</mj-accordion-title><mj-accordion-text>x</mj-accordion-text></mj-accordion-element></mj-accordion>
+  <mj-image src="https://x.test/i.png" />
+  <mj-carousel><mj-carousel-image src="https://x.test/a.png" /><mj-carousel-image src="https://x.test/b.png" /></mj-carousel>
+</mj-column></mj-section></mj-body></mjml>

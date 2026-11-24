@@ -82,7 +82,7 @@ impl<'a> Render<'a> for Carousel<'a> {
 
         let id = ctx.next_carousel_id();
         if n > 0 {
-            ctx.add_style(build_head_css(
+            ctx.add_component_head_style(build_head_css(
                 &id,
                 n,
                 icon_width,

@@ -123,3 +123,8 @@ and the `.mj-carousel-*` head stylesheet. The vendored golden's token is pinned 
 (`RenderContext::next_carousel_id`); every other byte is mjml's own output. The token is
 a purely internal anchor (radio `id`/`name` must agree with the `<label for>` and the
 stylesheet selectors), so pinning it changes nothing observable.
+
+**Note on `head_style_order`:** its references are rendered with `Math.random` stubbed
+to `() => 0`, which makes `genRandomHexString` return `0000000000000000`, so the carousel
+token matches mjmx without a hand pin; both files are unedited mjml output. See
+`docs/design/mjml-plugin-host-m1.md` step 4 for the commands.

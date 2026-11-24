@@ -82,3 +82,4 @@ golden_v5!(
     "generated_subset_raw_iconrow",
     "generated_subset_raw_iconrow_v5"
 );
+golden_v5!(head_style_order, "head_style_order", "head_style_order_v5");

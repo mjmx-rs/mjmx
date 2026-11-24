@@ -198,10 +198,11 @@ pub fn render_head(ctx: &RenderContext, title: &str, body: &str) -> String {
     // Component <style>s. mjml's `buildStyleFromComponents` concatenates *every*
     // registered component style into a single `<style type="text/css">` block, so two
     // components that both register head CSS (e.g. mj-navbar + mj-accordion) share one
-    // tag rather than getting one each.
-    if !ctx.styles().is_empty() {
+    // tag rather than getting one each. Per instance `componentHeadStyle` entries
+    // (mj-carousel) come first, then the per tag `headStyle` entries.
+    if !ctx.component_head_styles().is_empty() || !ctx.styles().is_empty() {
         h.push_str("<style type=\"text/css\">");
-        for style in ctx.styles() {
+        for style in ctx.component_head_styles().iter().chain(ctx.styles()) {
             h.push_str(style);
         }
         h.push_str("</style>");
