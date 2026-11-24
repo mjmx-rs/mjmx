@@ -9,7 +9,7 @@ use mjmx_ast::Element;
 use std::fmt::Write;
 
 use crate::components::css_class::{class_attr, css_class};
-use crate::context::RenderContext;
+use crate::context::{CellMode, RenderContext};
 use crate::render::{Render, RenderResult, STYLE_CAPACITY, inner_text, push_decl};
 
 // mjml defaults.
@@ -40,6 +40,7 @@ impl<'a> Table<'a> {
 
 impl<'a> Render<'a> for Table<'a> {
     fn render(&self, ctx: &mut RenderContext<'a>, buf: &mut String) -> RenderResult {
+        let cell = ctx.take_cell_mode();
         let attr = |name: &str, default: &'a str| {
             ctx.semantic
                 .attribute(self.element, name, Some(default))
@@ -88,13 +89,15 @@ impl<'a> Render<'a> for Table<'a> {
         // mjml puts the child's `css-class` on the wrapping `<td>` (mj-column /
         // mj-hero `renderChildren`), between `align` and `style`.
         let class = class_attr(css_class(ctx, self.element).as_deref());
-        buf.push_str("<td align=\"");
-        buf.push_str(align);
-        buf.push_str("\" ");
-        buf.push_str(&class);
-        buf.push_str("style=\"");
-        buf.push_str(&td_style);
-        buf.push_str("\">");
+        if cell == CellMode::Own {
+            buf.push_str("<td align=\"");
+            buf.push_str(align);
+            buf.push_str("\" ");
+            buf.push_str(&class);
+            buf.push_str("style=\"");
+            buf.push_str(&td_style);
+            buf.push_str("\">");
+        }
         buf.push_str("<table cellpadding=\"");
         buf.push_str(cellpadding);
         buf.push_str("\" cellspacing=\"");
@@ -110,7 +113,10 @@ impl<'a> Render<'a> for Table<'a> {
             " width=\"{width}\" border=\"0\" style=\"color:{color};font-family:{font_family};font-size:{font_size};line-height:{line_height};table-layout:{table_layout};width:{width};border:{border};{border_collapse}\">"
         );
         buf.push_str(&content);
-        buf.push_str("</table></td>");
+        buf.push_str("</table>");
+        if cell == CellMode::Own {
+            buf.push_str("</td>");
+        }
         Ok(())
     }
 }

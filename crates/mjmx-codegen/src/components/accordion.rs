@@ -13,7 +13,7 @@ use mjmx_syntax::MjmlTag;
 use std::fmt::Write;
 
 use crate::components::css_class::{class_attr, css_class, leading_class_attr};
-use crate::context::RenderContext;
+use crate::context::{CellMode, RenderContext};
 use crate::render::{Render, RenderResult, STYLE_CAPACITY, inner_text_trimmed, push_decl};
 
 // mjml defaults (mj-accordion).
@@ -75,6 +75,7 @@ impl<'a> Accordion<'a> {
 
 impl<'a> Render<'a> for Accordion<'a> {
     fn render(&self, ctx: &mut RenderContext<'a>, buf: &mut String) -> RenderResult {
+        let cell = ctx.take_cell_mode();
         let attr = |name: &str, default: &'a str| {
             ctx.semantic
                 .attribute(self.element, name, Some(default))
@@ -113,11 +114,13 @@ impl<'a> Render<'a> for Accordion<'a> {
         // mj-accordion has no `align`, so the column's wrapping `<td>` is `class`
         // (from `css-class`) then `style`.
         let class = class_attr(css_class(ctx, self.element).as_deref());
-        buf.push_str("<td ");
-        buf.push_str(&class);
-        buf.push_str("style=\"font-size:0px;padding:");
-        buf.push_str(padding);
-        buf.push_str(";word-break:break-word;\">");
+        if cell == CellMode::Own {
+            buf.push_str("<td ");
+            buf.push_str(&class);
+            buf.push_str("style=\"font-size:0px;padding:");
+            buf.push_str(padding);
+            buf.push_str(";word-break:break-word;\">");
+        }
         buf.push_str("<table cellspacing=\"0\" cellpadding=\"0\" class=\"mj-accordion\" style=\"width:100%;border-collapse:collapse;border:");
         buf.push_str(border);
         buf.push_str(";border-bottom:none;font-family:");
@@ -133,7 +136,10 @@ impl<'a> Render<'a> for Accordion<'a> {
                 render_element_row(el, inherited, ctx, buf);
             });
         }
-        buf.push_str("</tbody></table></td>");
+        buf.push_str("</tbody></table>");
+        if cell == CellMode::Own {
+            buf.push_str("</td>");
+        }
         Ok(())
     }
 }

@@ -272,6 +272,21 @@ pub struct MediaQuery {
     pub body: String,
 }
 
+/// Whether the next leaf writes the cell its parent column or hero owns in mjml.
+///
+/// mjmx folds that `<td>` into the leaf; mjml's `component.render()` leaves it to the
+/// parent. `Skip` renders a leaf the mjml way, for markup handed to a plugin host.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "first caller: plugin host milestone 3")
+)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum CellMode {
+    #[default]
+    Own,
+    Skip,
+}
+
 /// Mutable render state accumulated during the body pass and consumed by the head.
 ///
 /// Borrows the document arena for lifetime `'a` through the owned [`Semantic`] view.
@@ -328,6 +343,9 @@ pub struct RenderContext<'a> {
     registry: Option<&'a dyn ComponentLookup>,
     hamburger_seq: u32,
     carousel_seq: u32,
+    /// Cell mode for the next leaf; one shot, reset by
+    /// [`take_cell_mode`](Self::take_cell_mode).
+    pub(crate) cell_mode: CellMode,
     /// Source-mapping collector. `None` — the default — means no mapping is recorded and
     /// the instrumentation in [`crate::render`] short-circuits to a plain call, so the
     /// ordinary render path pays nothing but one `Option` check per element. Enabling it
@@ -359,8 +377,16 @@ impl<'a> RenderContext<'a> {
             registry: None,
             hamburger_seq: 0,
             carousel_seq: 0,
+            cell_mode: CellMode::Own,
             sourcemap: None,
         }
+    }
+
+    /// The cell mode for the leaf about to render, reset to [`CellMode::Own`] so it
+    /// never reaches the leaf's own children or a later sibling.
+    #[must_use]
+    pub(crate) fn take_cell_mode(&mut self) -> CellMode {
+        std::mem::take(&mut self.cell_mode)
     }
 
     /// Attach a custom-component registry, so dispatch can render a registered tag the

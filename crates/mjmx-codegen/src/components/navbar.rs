@@ -12,7 +12,7 @@ use std::fmt::Write;
 
 use crate::components::css_class::{class_attr, css_class};
 use crate::components::navbar_link::NavbarLink;
-use crate::context::RenderContext;
+use crate::context::{CellMode, RenderContext};
 use crate::render::{Render, RenderResult, push_decl};
 
 // mjml defaults.
@@ -49,6 +49,7 @@ impl<'a> Navbar<'a> {
 
 impl<'a> Render<'a> for Navbar<'a> {
     fn render(&self, ctx: &mut RenderContext<'a>, buf: &mut String) -> RenderResult {
+        let cell = ctx.take_cell_mode();
         let align = self.resolve(ctx, "align", ALIGN);
         let base_url = self.element.attr("base-url");
         let hamburger = self.element.attr("hamburger") == Some("hamburger");
@@ -68,15 +69,17 @@ impl<'a> Render<'a> for Navbar<'a> {
         // mjml puts the child's `css-class` on the wrapping `<td>` (mj-column /
         // mj-hero `renderChildren`), between `align` and `style`.
         let class = class_attr(css_class(ctx, self.element).as_deref());
-        buf.push_str("<td align=\"");
-        buf.push_str(align);
-        buf.push_str("\" ");
-        buf.push_str(&class);
-        buf.push_str("style=\"font-size:0px;");
-        if let Some(p) = padding {
-            push_decl(buf, "padding", p);
+        if cell == CellMode::Own {
+            buf.push_str("<td align=\"");
+            buf.push_str(align);
+            buf.push_str("\" ");
+            buf.push_str(&class);
+            buf.push_str("style=\"font-size:0px;");
+            if let Some(p) = padding {
+                push_decl(buf, "padding", p);
+            }
+            buf.push_str("word-break:break-word;\">");
         }
-        buf.push_str("word-break:break-word;\">");
 
         if hamburger {
             let id = ctx.next_hamburger_id();
@@ -137,7 +140,9 @@ impl<'a> Render<'a> for Navbar<'a> {
         buf.push_str("<!--[if mso | IE]></td></tr></table><![endif]-->");
         buf.push_str("</div>");
 
-        buf.push_str("</td>");
+        if cell == CellMode::Own {
+            buf.push_str("</td>");
+        }
         Ok(())
     }
 }

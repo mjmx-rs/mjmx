@@ -4,7 +4,7 @@ use mjmx_ast::Element;
 use std::fmt::Write;
 
 use crate::components::css_class::{class_attr, css_class};
-use crate::context::RenderContext;
+use crate::context::{CellMode, RenderContext};
 use crate::render::{Render, RenderResult, STYLE_CAPACITY, push_decl};
 
 // mjml defaults.
@@ -31,6 +31,7 @@ impl<'a> Image<'a> {
 
 impl<'a> Render<'a> for Image<'a> {
     fn render(&self, ctx: &mut RenderContext<'a>, buf: &mut String) -> RenderResult {
+        let cell = ctx.take_cell_mode();
         let attr = |name: &str, default: &'a str| {
             ctx.semantic
                 .attribute(self.element, name, Some(default))
@@ -89,13 +90,15 @@ impl<'a> Render<'a> for Image<'a> {
         // mjml puts the child's `css-class` on the wrapping `<td>` (mj-column /
         // mj-hero `renderChildren`), between `align` and `style`.
         let class = class_attr(css_class(ctx, self.element).as_deref());
-        buf.push_str("<td align=\"");
-        buf.push_str(align);
-        buf.push_str("\" ");
-        buf.push_str(&class);
-        buf.push_str("style=\"");
-        buf.push_str(&td_style);
-        buf.push_str("\">");
+        if cell == CellMode::Own {
+            buf.push_str("<td align=\"");
+            buf.push_str(align);
+            buf.push_str("\" ");
+            buf.push_str(&class);
+            buf.push_str("style=\"");
+            buf.push_str(&td_style);
+            buf.push_str("\">");
+        }
 
         buf.push_str(
             "<table border=\"0\" cellpadding=\"0\" cellspacing=\"0\" role=\"presentation\" style=\"border-collapse:collapse;border-spacing:0px;\">",
@@ -130,7 +133,10 @@ impl<'a> Render<'a> for Image<'a> {
             buf.push_str("</a>");
         }
 
-        buf.push_str("</td></tr></tbody></table></td>");
+        buf.push_str("</td></tr></tbody></table>");
+        if cell == CellMode::Own {
+            buf.push_str("</td>");
+        }
         Ok(())
     }
 }

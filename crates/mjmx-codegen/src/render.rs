@@ -16,7 +16,7 @@ use crate::components::{
     Accordion, Body, Button, Carousel, Column, Divider, Group, Hero, Image, Navbar, NavbarLink,
     Raw, Section, Social, SocialElement, Spacer, Table, Text, Wrapper,
 };
-use crate::context::RenderContext;
+use crate::context::{CellMode, RenderContext};
 use crate::custom::ComponentCx;
 
 /// The result of rendering: unit on success, a [`Diagnostic`] on failure.
@@ -265,6 +265,7 @@ fn render_custom_in_cell<'a>(
 ) -> RenderResult {
     use crate::components::css_class::css_class;
 
+    let cell = ctx.take_cell_mode();
     // Resolve the cell attributes from the component's own attributes (no built-in default;
     // mjml omits an undefined value). `css_class` also folds any `mj-class` css-class in.
     let align = ctx.semantic.attribute(element, "align", None);
@@ -302,25 +303,29 @@ fn render_custom_in_cell<'a>(
     style.push_str("word-break:break-word;");
 
     // Attributes in mjml's `htmlAttributes` order: align, class, style — undefined omitted.
-    buf.push_str("<td");
-    if let Some(align) = align {
-        buf.push_str(" align=\"");
-        buf.push_str(align);
-        buf.push('"');
+    if cell == CellMode::Own {
+        buf.push_str("<td");
+        if let Some(align) = align {
+            buf.push_str(" align=\"");
+            buf.push_str(align);
+            buf.push('"');
+        }
+        if let Some(class) = class.as_deref() {
+            buf.push_str(" class=\"");
+            buf.push_str(class);
+            buf.push('"');
+        }
+        buf.push_str(" style=\"");
+        buf.push_str(&style);
+        buf.push_str("\">");
     }
-    if let Some(class) = class.as_deref() {
-        buf.push_str(" class=\"");
-        buf.push_str(class);
-        buf.push('"');
-    }
-    buf.push_str(" style=\"");
-    buf.push_str(&style);
-    buf.push_str("\">");
 
     let mut cx = ComponentCx::new(element, ctx, buf);
     comp.render(&mut cx)?;
 
-    buf.push_str("</td>");
+    if cell == CellMode::Own {
+        buf.push_str("</td>");
+    }
     Ok(())
 }
 
@@ -346,6 +351,52 @@ fn render_custom_container<'a>(
     result
 }
 
+/// Whether `element` is a leaf that writes the cell its parent column or hero owns in
+/// mjml: the ten builtin leaves, and a registered Tier 1 custom component.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "first caller: plugin host milestone 3")
+)]
+fn writes_parent_cell(element: &Element<'_>, ctx: &RenderContext<'_>) -> bool {
+    match element.tag {
+        MjmlTag::MjText
+        | MjmlTag::MjImage
+        | MjmlTag::MjButton
+        | MjmlTag::MjDivider
+        | MjmlTag::MjSpacer
+        | MjmlTag::MjTable
+        | MjmlTag::MjSocial
+        | MjmlTag::MjNavbar
+        | MjmlTag::MjCarousel
+        | MjmlTag::MjAccordion => true,
+        MjmlTag::Unknown => ctx
+            .registry()
+            .and_then(|reg| reg.get(element.raw_tag.as_str()))
+            .is_some_and(|comp| !comp.is_container()),
+        _ => false,
+    }
+}
+
+/// Render an element as mjml's `component.render()` would: without the cell a parent
+/// column or hero writes around a leaf.
+///
+/// The cell mode is set only for leaves, which take it before writing anything, so it
+/// never reaches a container's descendants or a leaf's own children.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "first caller: plugin host milestone 3")
+)]
+pub(crate) fn render_bare<'a>(
+    element: &'a Element<'a>,
+    ctx: &mut RenderContext<'a>,
+    buf: &mut String,
+) -> RenderResult {
+    if writes_parent_cell(element, ctx) {
+        ctx.cell_mode = CellMode::Skip;
+    }
+    render_element(element, ctx, buf)
+}
+
 /// Build the diagnostic for a tag the body renderer cannot emit. Two distinct cases,
 /// worded so neither reads as "a feature mjmx has not built yet": an unrecognized tag
 /// does not exist in MJML at all (matching mjml's "Element X doesn't exist or is not
@@ -366,4 +417,231 @@ pub(crate) fn unsupported(element: &Element<'_>) -> Diagnostic {
     ))
     .with_label(element.span(), "not a body component")
     .with_help("this element is only valid inside <mj-head>")
+}
+
+#[cfg(test)]
+mod tests {
+    use mjmx_allocator::Allocator;
+    use mjmx_ast::Document;
+    use mjmx_semantic::Semantic;
+
+    use super::*;
+    use crate::context::RenderOptions;
+    use crate::custom::{ComponentRegistry, CustomComponent};
+
+    const BODY_OPEN: &str = "<mjml><mj-body><mj-section><mj-column>";
+    const BODY_CLOSE: &str = "</mj-column></mj-section></mj-body></mjml>";
+    const CELL_ATTRS: &str =
+        " css-class=\"a b\" align=\"right\" padding=\"4px\" container-background-color=\"#eee\"";
+
+    /// Each leaf as `(tag, rest)`: the source is `<{tag}{attrs}{rest}`, so attributes
+    /// can be spliced in after the tag name.
+    const LEAVES: &[(&str, &str)] = &[
+        ("mj-text", ">x</mj-text>"),
+        ("mj-image", " src=\"https://x.test/a.png\" />"),
+        ("mj-button", " href=\"https://x.test\">b</mj-button>"),
+        ("mj-divider", " />"),
+        ("mj-spacer", " />"),
+        ("mj-table", "><tr><td>x</td></tr></mj-table>"),
+        (
+            "mj-social",
+            "><mj-social-element name=\"github\" href=\"https://x.test\">g</mj-social-element></mj-social>",
+        ),
+        (
+            "mj-navbar",
+            "><mj-navbar-link href=\"https://x.test\">n</mj-navbar-link></mj-navbar>",
+        ),
+        (
+            "mj-carousel",
+            "><mj-carousel-image src=\"https://x.test/a.png\" /></mj-carousel>",
+        ),
+        (
+            "mj-accordion",
+            "><mj-accordion-element><mj-accordion-title>t</mj-accordion-title><mj-accordion-text>x</mj-accordion-text></mj-accordion-element></mj-accordion>",
+        ),
+        ("mj-badge", " />"),
+    ];
+
+    /// A Tier 1 leaf.
+    struct Badge;
+
+    impl CustomComponent for Badge {
+        fn tag(&self) -> &str {
+            "mj-badge"
+        }
+
+        fn render(&self, cx: &mut ComponentCx<'_, '_>) -> Result<(), Diagnostic> {
+            cx.write("<span>b</span>");
+            Ok(())
+        }
+    }
+
+    /// A Tier 2 container.
+    struct Frame;
+
+    impl CustomComponent for Frame {
+        fn tag(&self) -> &str {
+            "mj-frame"
+        }
+
+        fn is_container(&self) -> bool {
+            true
+        }
+
+        fn render(&self, cx: &mut ComponentCx<'_, '_>) -> Result<(), Diagnostic> {
+            cx.write("<div class=\"frame\">");
+            cx.render_children()?;
+            cx.write("</div>");
+            Ok(())
+        }
+    }
+
+    fn registry() -> ComponentRegistry {
+        ComponentRegistry::new().with(Badge).with(Frame)
+    }
+
+    fn in_column(leaves: &str) -> String {
+        format!("{BODY_OPEN}{leaves}{BODY_CLOSE}")
+    }
+
+    /// A fresh context per render keeps carousel and navbar ids equal across renders.
+    fn context<'a>(document: &Document<'a>, registry: &'a ComponentRegistry) -> RenderContext<'a> {
+        let (semantic, _) = Semantic::build_with_fonts(document, None);
+        let mut ctx = RenderContext::new(RenderOptions::default(), semantic);
+        ctx.set_components(registry);
+        ctx
+    }
+
+    /// The element at `path`, as element child indices from `mj-body`.
+    fn find<'a>(document: &Document<'a>, path: &[usize]) -> &'a Element<'a> {
+        let root = document.root_element().expect("mjml root");
+        let mut el = root
+            .element_children()
+            .find(|el| el.tag == MjmlTag::MjBody)
+            .expect("mj-body");
+        for &index in path {
+            el = el.element_children().nth(index).expect("element at path");
+        }
+        el
+    }
+
+    /// The first column child rendered owned and bare, each in its own context.
+    fn render_both(src: &str) -> (String, String) {
+        let allocator = Allocator::new();
+        let document = mjmx_parser::parse(src, &allocator).document;
+        let reg = registry();
+        let element = find(&document, &[0, 0, 0]);
+
+        let mut owned = String::new();
+        render_element(element, &mut context(&document, &reg), &mut owned).expect("owned");
+        let mut bare = String::new();
+        render_bare(element, &mut context(&document, &reg), &mut bare).expect("bare");
+        (owned, bare)
+    }
+
+    fn assert_owned_is_cell_around_bare(owned: &str, bare: &str) {
+        assert!(
+            owned.starts_with("<td"),
+            "owned output opens the cell: {owned}"
+        );
+        let open = &owned[..=owned.find('>').expect("cell open tag")];
+        assert_eq!(owned, format!("{open}{bare}</td>"));
+    }
+
+    #[test]
+    fn bare_is_owned_without_the_cell() {
+        for (tag, rest) in LEAVES {
+            let (owned, bare) = render_both(&in_column(&format!("<{tag}{rest}")));
+            assert_owned_is_cell_around_bare(&owned, &bare);
+        }
+    }
+
+    #[test]
+    fn bare_drops_a_cell_built_from_cell_attributes() {
+        for (tag, rest) in LEAVES {
+            let (owned, bare) = render_both(&in_column(&format!("<{tag}{CELL_ATTRS}{rest}")));
+            assert_owned_is_cell_around_bare(&owned, &bare);
+        }
+    }
+
+    #[test]
+    fn bare_keeps_inner_content() {
+        let (_, text) = render_both(&in_column("<mj-text height=\"40px\">x</mj-text>"));
+        assert!(text.contains("<!--[if mso | IE]><table"), "{text}");
+
+        let (_, image) = render_both(&in_column(
+            "<mj-image src=\"https://x.test/a.png\" href=\"https://x.test\" />",
+        ));
+        assert!(image.contains("<a href=\"https://x.test\""), "{image}");
+    }
+
+    #[test]
+    fn cell_mode_is_one_shot() {
+        let allocator = Allocator::new();
+        let src = in_column("<mj-text>a</mj-text><mj-text>b</mj-text>");
+        let document = mjmx_parser::parse(&src, &allocator).document;
+        let reg = registry();
+        let mut ctx = context(&document, &reg);
+
+        let mut first = String::new();
+        render_bare(find(&document, &[0, 0, 0]), &mut ctx, &mut first).expect("bare");
+        assert_eq!(ctx.cell_mode, CellMode::Own);
+
+        let mut second = String::new();
+        render_element(find(&document, &[0, 0, 1]), &mut ctx, &mut second).expect("owned");
+        assert!(second.starts_with("<td"), "{second}");
+    }
+
+    #[test]
+    fn bare_leaf_keeps_its_children() {
+        let (owned, bare) = render_both(&in_column(
+            "<mj-social><mj-social-element name=\"github\" href=\"https://x.test\">g</mj-social-element></mj-social>",
+        ));
+        assert!(bare.contains("https://x.test"), "{bare}");
+        assert!(owned.contains(&bare));
+    }
+
+    #[test]
+    fn bare_leaves_non_leaves_alone() {
+        for src in [
+            "<mj-frame><mj-text>x</mj-text></mj-frame>",
+            "<mj-raw><p>x</p></mj-raw>",
+        ] {
+            let allocator = Allocator::new();
+            let src = in_column(src);
+            let document = mjmx_parser::parse(&src, &allocator).document;
+            let reg = registry();
+            let element = find(&document, &[0, 0, 0]);
+
+            let mut owned = String::new();
+            render_element(element, &mut context(&document, &reg), &mut owned).expect("owned");
+            let mut ctx = context(&document, &reg);
+            let mut bare = String::new();
+            render_bare(element, &mut ctx, &mut bare).expect("bare");
+
+            assert_eq!(bare, owned);
+            assert_eq!(ctx.cell_mode, CellMode::Own);
+        }
+
+        let (frame, _) = render_both(&in_column("<mj-frame><mj-text>x</mj-text></mj-frame>"));
+        assert!(frame.contains("<td"), "{frame}");
+    }
+
+    #[test]
+    fn bare_unknown_tag_errors_without_setting_the_mode() {
+        let allocator = Allocator::new();
+        let src = in_column("<mj-nope />");
+        let document = mjmx_parser::parse(&src, &allocator).document;
+        let reg = registry();
+        let mut ctx = context(&document, &reg);
+
+        let err = render_bare(find(&document, &[0, 0, 0]), &mut ctx, &mut String::new())
+            .expect_err("unknown tag");
+        assert!(
+            err.message.contains("not a recognized MJML component"),
+            "{}",
+            err.message
+        );
+        assert_eq!(ctx.cell_mode, CellMode::Own);
+    }
 }

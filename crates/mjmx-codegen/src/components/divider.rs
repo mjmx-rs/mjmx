@@ -4,7 +4,7 @@ use mjmx_ast::Element;
 use std::fmt::Write;
 
 use crate::components::css_class::{class_attr, css_class};
-use crate::context::RenderContext;
+use crate::context::{CellMode, RenderContext};
 use crate::render::{Render, RenderResult, STYLE_CAPACITY, push_decl};
 
 // mjml defaults.
@@ -30,6 +30,7 @@ impl<'a> Divider<'a> {
 
 impl<'a> Render<'a> for Divider<'a> {
     fn render(&self, ctx: &mut RenderContext<'a>, buf: &mut String) -> RenderResult {
+        let cell = ctx.take_cell_mode();
         let attr = |name: &str, default: &'a str| {
             ctx.semantic
                 .attribute(self.element, name, Some(default))
@@ -72,13 +73,15 @@ impl<'a> Render<'a> for Divider<'a> {
         // mjml puts the child's `css-class` on the wrapping `<td>` (mj-column /
         // mj-hero `renderChildren`), between `align` and `style`.
         let class = class_attr(css_class(ctx, self.element).as_deref());
-        buf.push_str("<td align=\"");
-        buf.push_str(align);
-        buf.push_str("\" ");
-        buf.push_str(&class);
-        buf.push_str("style=\"");
-        buf.push_str(&td_style);
-        buf.push_str("\">");
+        if cell == CellMode::Own {
+            buf.push_str("<td align=\"");
+            buf.push_str(align);
+            buf.push_str("\" ");
+            buf.push_str(&class);
+            buf.push_str("style=\"");
+            buf.push_str(&td_style);
+            buf.push_str("\">");
+        }
         buf.push_str("<p style=\"border-top:");
         buf.push_str(&border_top);
         buf.push_str(";font-size:1px;margin:");
@@ -90,7 +93,9 @@ impl<'a> Render<'a> for Divider<'a> {
             buf,
             "<!--[if mso | IE]><table align=\"{align}\" border=\"0\" cellpadding=\"0\" cellspacing=\"0\" style=\"border-top:{border_top};font-size:1px;margin:{margin};width:{outlook_width}px;\" role=\"presentation\" width=\"{outlook_width}px\" ><tr><td style=\"height:0;line-height:0;\"> &nbsp;\n</td></tr></table><![endif]-->"
         );
-        buf.push_str("</td>");
+        if cell == CellMode::Own {
+            buf.push_str("</td>");
+        }
         Ok(())
     }
 }

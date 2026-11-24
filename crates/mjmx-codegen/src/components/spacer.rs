@@ -3,7 +3,7 @@
 use mjmx_ast::Element;
 
 use crate::components::css_class::{class_attr, css_class};
-use crate::context::RenderContext;
+use crate::context::{CellMode, RenderContext};
 use crate::render::{Render, RenderResult, STYLE_CAPACITY, push_decl};
 
 // mjml default: 20px tall, no padding.
@@ -24,6 +24,7 @@ impl<'a> Spacer<'a> {
 
 impl<'a> Render<'a> for Spacer<'a> {
     fn render(&self, ctx: &mut RenderContext<'a>, buf: &mut String) -> RenderResult {
+        let cell = ctx.take_cell_mode();
         let height = ctx
             .semantic
             .attribute(self.element, "height", Some(HEIGHT))
@@ -46,17 +47,21 @@ impl<'a> Render<'a> for Spacer<'a> {
         td_style.push_str("word-break:break-word;");
         // mj-spacer has no `align`, so the wrapping `<td>` is `class` then `style`.
         let class = class_attr(css_class(ctx, self.element).as_deref());
-        buf.push_str("<td ");
-        buf.push_str(&class);
-        buf.push_str("style=\"");
-        buf.push_str(&td_style);
-        buf.push_str("\">");
+        if cell == CellMode::Own {
+            buf.push_str("<td ");
+            buf.push_str(&class);
+            buf.push_str("style=\"");
+            buf.push_str(&td_style);
+            buf.push_str("\">");
+        }
         buf.push_str("<div style=\"height:");
         buf.push_str(height);
         buf.push_str(";line-height:");
         buf.push_str(height);
         buf.push_str(";\">&#8202;</div>");
-        buf.push_str("</td>");
+        if cell == CellMode::Own {
+            buf.push_str("</td>");
+        }
         Ok(())
     }
 }

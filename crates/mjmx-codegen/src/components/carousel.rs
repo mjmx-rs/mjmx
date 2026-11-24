@@ -15,7 +15,7 @@ use std::fmt::Write;
 use std::borrow::Cow;
 
 use crate::components::css_class::{class_attr, css_class, suffix_css_classes};
-use crate::context::RenderContext;
+use crate::context::{CellMode, RenderContext};
 use crate::render::{Render, RenderResult};
 
 // mjml defaults (mj-carousel).
@@ -49,6 +49,7 @@ impl<'a> Carousel<'a> {
 
 impl<'a> Render<'a> for Carousel<'a> {
     fn render(&self, ctx: &mut RenderContext<'a>, buf: &mut String) -> RenderResult {
+        let cell = ctx.take_cell_mode();
         let attr = |name: &str, default: &'a str| {
             ctx.semantic
                 .attribute(self.element, name, Some(default))
@@ -94,11 +95,13 @@ impl<'a> Render<'a> for Carousel<'a> {
         // mjml puts the child's `css-class` on the wrapping `<td>` (mj-column /
         // mj-hero `renderChildren`), between `align` and `style`.
         let class = class_attr(css_class(ctx, self.element).as_deref());
-        buf.push_str("<td align=\"");
-        buf.push_str(align);
-        buf.push_str("\" ");
-        buf.push_str(&class);
-        buf.push_str("style=\"font-size:0px;word-break:break-word;\">");
+        if cell == CellMode::Own {
+            buf.push_str("<td align=\"");
+            buf.push_str(align);
+            buf.push_str("\" ");
+            buf.push_str(&class);
+            buf.push_str("style=\"font-size:0px;word-break:break-word;\">");
+        }
         buf.push_str("<!--[if !mso]><!--><div class=\"mj-carousel\">");
 
         // Radios.
@@ -195,7 +198,9 @@ impl<'a> Render<'a> for Carousel<'a> {
             );
         }
 
-        buf.push_str("</td>");
+        if cell == CellMode::Own {
+            buf.push_str("</td>");
+        }
         Ok(())
     }
 }

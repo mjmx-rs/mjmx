@@ -3,7 +3,7 @@
 use mjmx_ast::Element;
 
 use crate::components::css_class::{class_attr, css_class};
-use crate::context::RenderContext;
+use crate::context::{CellMode, RenderContext};
 use crate::render::{Render, RenderResult, STYLE_CAPACITY, inner_text, push_decl};
 
 // mjml default: Ubuntu font stack; color #000000. Whether the Ubuntu face is actually
@@ -31,6 +31,7 @@ impl<'a> Text<'a> {
 
 impl<'a> Render<'a> for Text<'a> {
     fn render(&self, ctx: &mut RenderContext<'a>, buf: &mut String) -> RenderResult {
+        let cell = ctx.take_cell_mode();
         // Every themeable attribute resolves through the semantic layer so that
         // <mj-attributes> / mj-class / inline overrides win over the component
         // default, in that precedence order. Attributes with no mjml default are
@@ -95,13 +96,15 @@ impl<'a> Render<'a> for Text<'a> {
         // mjml's `mj-column` / `mj-hero` wrap each child in `<td align class style>`,
         // taking the class from the *child's* `css-class`.
         let class = class_attr(css_class(ctx, self.element).as_deref());
-        buf.push_str("<td align=\"");
-        buf.push_str(align);
-        buf.push_str("\" ");
-        buf.push_str(&class);
-        buf.push_str("style=\"");
-        buf.push_str(&td_style);
-        buf.push_str("\">");
+        if cell == CellMode::Own {
+            buf.push_str("<td align=\"");
+            buf.push_str(align);
+            buf.push_str("\" ");
+            buf.push_str(&class);
+            buf.push_str("style=\"");
+            buf.push_str(&td_style);
+            buf.push_str("\">");
+        }
         // A fixed height wraps the div in an Outlook ghost cell.
         if let Some(h) = height {
             buf.push_str("<!--[if mso | IE]><table role=\"presentation\" border=\"0\" cellpadding=\"0\" cellspacing=\"0\"><tr><td height=\"");
@@ -118,7 +121,9 @@ impl<'a> Render<'a> for Text<'a> {
         if height.is_some() {
             buf.push_str("<!--[if mso | IE]></td></tr></table><![endif]-->");
         }
-        buf.push_str("</td>");
+        if cell == CellMode::Own {
+            buf.push_str("</td>");
+        }
         Ok(())
     }
 }
