@@ -164,3 +164,411 @@ Use real package names in backticks.
 `ComponentLookup`, `ComponentCx` and `render_with_components` exist as
 described; the cascade order matches `Semantic::attribute`; no `--config` flag
 exists today.
+
+# Round 2
+
+Target: `docs/design/mjml-plugin-host.md`, lines 61 to 373, after the rewrite
+for the round 1 blockers. Reviewers: implementation readiness (completed),
+codebase details (completed), style (completed).
+
+Verdict: FAIL. Both technical reviewers fail it. The 13 round 1 majors the
+doc lists as open still block approval on their own.
+
+## Round 1 blockers, rechecked
+
+| round 1 blocker | status |
+| --- | --- |
+| 1. cell ownership | partly fixed; reopened by the fragment path (R2 blocker 2) and a wrong wrapper attribute (R2 blocker 3) |
+| 2. node ids | Rust side fixed; JS side cannot find `$id` (R2 blocker 4) |
+| 3. fragments mid render | arena and cascade fixed; flow contradicts itself (R2 blocker 2) |
+| 4. synchronous stdio | fixed; nits only |
+| 5. wire schemas | fixed; nits only |
+
+## Blockers
+
+**1. No interface between codegen and the host crate.** (both reviewers;
+lines 74 to 84, 137 to 139, 297 to 307) `ComponentLookup` returns a
+`CustomComponent` whose `render(&self, &mut ComponentCx)` cannot reach
+`ctx.parent`, `host_nodes`, the allocator or `dispatch_bare` (`pub(crate)`),
+cannot return `attributes`, `styles`, `HeadOut` or a raw flag, and cannot be
+reentered by a `renderNode` arriving mid `render`. Codegen cannot depend on
+the host crate, so it needs its own trait with full signatures, its threading
+through `RenderContext` and `render_impl`, the branch in the `MjmlTag::Unknown`
+arm that picks it, and interior mutability for the process state.
+
+**2. Fragment path contradicts the render boundary, and there are two
+`renderMJML` flows.** (both reviewers; lines 146 to 163, 259 to 261, 287 to
+290) Fragment children go through `dispatch`, but builtin leaves write their
+own `<td>` (image.rs, button.rs, text.rs), so `renderMJML('<mj-image>')`
+returns a double cell for `mjml-chart`, `mjml-chartjs`, `mjml-qr-code`. One
+section has mjmx parse the whole `renderMJML` string; the host section has
+mjml's JS parse it and send each node. Pick one flow; fragment children must go
+through `dispatch_bare` with a stated `ctx.parent`.
+
+**3. `vertical-align` on the Column and Hero wrapper is wrong.** (codebase
+details; line 93) Real mjml output has no `vertical-align` on the cell
+(`fixtures/css_class_content.html:115`, an `mj-button` whose default is
+`middle`; `fixtures/generated_subset_doc_v5.html:195`); no fixture contains
+`vertical-align=`. The cell is `align`, `class`, `style`, as `render_custom_in_cell`
+already records.
+
+**4. The proxy cannot recover `$id` or its snapshot.** (implementation
+readiness; lines 133 to 141, 282 to 286) mjml-core's constructor keeps
+`props`, `children`, `content`, `rawAttrs` and a `this.attributes` with
+defaults merged; a top level `$id` and the pre default attributes are dropped.
+`renderChildren`'s `attributes` option merges into constructor input, not the
+child JSON, so the stated change rule misses the case it claims. The proxy must
+override the constructor to capture `initialDatas`, and the compared objects
+must be named.
+
+## Majors
+
+5. Container audit deferred, but the code already answers it: `wrapper.rs:137`
+   drops non section children; `section.rs:65` and `group.rs:100` leave plugin
+   children out of the sibling count, so column widths diverge;
+   `section.rs:176` and `group.rs:119` write no ghost `<td>`. (both)
+6. `Body` and `Wrapper` wrapper rows give no markup. (all three)
+7. `rawElement` has no path to `is_raw_element` (`render.rs:181`, only
+   `MjRaw`), which `column.rs:701,719` and `hero.rs:174` use. (both)
+8. No source for `Props` and `Ctx` when an mjmx parent renders a plugin node:
+   `render_children` passes no index or counts; `gutter` and `direction` live
+   in the `Gutter` constructor argument; `ctx.parent` save and restore
+   unstated. (both)
+9. `dispatch_bare` split list deferred, but known now: text, image, button,
+   divider, table, social, navbar, carousel write the parent cell; section,
+   group, column have parent owned ghost cells. (both)
+10. Sourcemap refusal unreachable: `sourcemap_refusal` has no registry input
+    and the sourcemap path passes `registry: None`, so a plugin tag fails
+    earlier as unknown. `mjmx dev` uses `render_with_sourcemap` for source
+    lookup (`routes.rs:85`), so plugin documents lose it in `dev`. (both)
+11. Synthesized `mj-raw` comment nodes and head nodes have no element for
+    `$id`. (implementation readiness)
+12. Allocator threading names one entry point; `render_impl`, three
+    `render_document*` functions and five umbrella call sites build the
+    context. `mjmx-codegen` has `mjmx-allocator` and `mjmx-parser` only as dev
+    dependencies. (both)
+13. Milestone order breaks the protocol: milestone 2's `render` needs `$id`
+    (milestone 3) and `GlobalSnapshot`, `HeadOut` (milestone 6); goldens need a
+    harness and either the `dependencies` merge or soft validation. (both)
+14. Fragment diagnostics: no field or type for the host tag stack, no origin
+    flag separating fragment nodes from `renderNode { id }` nodes, no handling
+    of fragment parse errors, unclear which labels are relabeled. (implementation
+    readiness)
+15. Attribute split and `GlobalSnapshot` undesigned:
+    `Semantic::resolved_attributes` folds `mj-all` in; `AttributesRegistry`
+    fields are private with no whole map accessor. (codebase details)
+16. Style string from `styles`: nil and empty omission, declaration order,
+    whether the ghost `<td>` always has `class=""`. (codebase details)
+17. LSP and CLI wiring: the LSP never renders and calls plain `lint`; `lsp`
+    takes no arguments; flag placement against `RenderOptionArgs`; timeout
+    unit and default. (codebase details)
+18. "Host tag", "plugin tag", "plugin node" used without a definition. (style)
+
+## Nits
+
+- Fragment copy must use `alloc_str`; `alloc(String)` leaks the heap buffer.
+- `breakpoint` duplicated in `render`; `renderNode.parent` is constant.
+- EOF from `readSync` unhandled; direct `fs.writeSync(1)` by a plugin bypasses
+  the redirect.
+- `HostError.tag`: who fills it.
+- Fractional `containerWidth` never reaches a `u32`.
+- Plugin head tags hit the unknown `<mj-head>` child warning in
+  `Semantic::build_with_fonts`.
+- Flat `--config` beside mjml's dotted `--config.*`; state it is
+  `mjmlConfigPath`.
+- Docs stay stale from milestone 2 to 9.
+- Wording: "read only on the host side", "which resolves", "its own", "ids are
+  a per render table", "grow and die", "So changed means", "after all", "as
+  above", "per element attribute split", `preprocessors: number`, "values from
+  the reply", "byte identical" against what, "covers", "no subprocess there",
+  round 1 item numbers need the review file path.
+
+## Round 2 resolution
+
+Status: resolved. Every proposed fix was accepted (auto accept) and applied in
+round 3 of the design; no finding was contested or escalated. Declined nits:
+fractional `containerWidth` (mjmx keeps a `u32`, as today), and the stale docs
+window, which round 3 closes anyway by moving the reversal into milestone 2.
+
+Main changes in round 3:
+
+- Milestone 0, parent writes the cell: removes the bare render mode and the
+  double cell in the fragment path (R2 blockers 2, 3; R1 blocker 1).
+- `HostBridge` trait in codegen with a reentrant `node` callback (R2 blocker 1).
+- One `renderMJML` flow: the host patches mjml-core's `renderMJML` and
+  `processing` to send MJML text (R2 blocker 2).
+- `vertical-align` removed from the column cell; full wrapper table read from
+  the 5.4.0 renderers (R2 blocker 3, majors 5, 6).
+- Proxies keep `initialDatas`; changes are detected on it (R2 blocker 4).
+- Answers to every round 1 major: file table, `parse_with`, `classesDefault`,
+  props mapping, linter, head style order, runtime start, mjml's working
+  directory config rule, `HostHandle` mutex, timeout, preprocessing of
+  partials, test plan, failure policy.
+
+# Round 3
+
+Target: `docs/design/mjml-plugin-host.md`, lines 67 to 577. Reviewers:
+implementation readiness (completed, FAIL, 0 blockers, 11 majors), codebase
+details (completed, FAIL, 2 blockers, 16 majors), style (completed, pass with
+changes, 1 major, 13 nits).
+
+Trend: blockers 5, then 4, then 2. Both round 3 blockers are a wrong fact and
+an internal contradiction, not design gaps. The majors are now signatures,
+file coverage and test detail.
+
+## Blockers
+
+1. **Wrong call sites.** (CD; lines 223 to 227) Of the five umbrella
+   `Allocator::new()` sites, only `render_source` (`lib.rs:128`, codegen call at
+   209) and `render_with_sourcemap` (`:427`, call at 432) render; `:562`
+   `format`, `:602` `migrate_with_notes`, `:621` `lint` do not. The codegen
+   doctest at `crates/mjmx-codegen/src/lib.rs:20` also breaks on the signature
+   change.
+2. **Who writes a plugin child's wrapper.** (CD; lines 92 to 105, 115 to 123,
+   182 to 186) The Wrappers section and the container changes have the parent
+   write it; the codegen interface has the host arm write it. Wrapper values
+   exist only after the reply, so the parent cannot write first without
+   buffering. Followed literally, both write: a double cell. Column's behaviour
+   for a plugin child, which has no `Cell`, is unstated.
+
+## Majors
+
+3. Milestone 0 cell source: no dispatcher from `&Element` to `Cell`
+   (`cell_for`), no fallback, `Cell` lacks a lifetime. (IR, CD)
+4. Milestone 0 ignores Tier 1 and Tier 2 custom components:
+   `render_custom_in_cell` writes its own `<td>` (double cell after the move;
+   `custom_components.rs:66,113` assert it); Tier 2 children lose cells.
+   (IR, CD)
+5. "Byte identical" gate has no mechanism: `golden.rs` and `golden_v5.rs`
+   compare semantically. Needs a byte snapshot before milestone 0. Leaf
+   sourcemap ranges also move. (CD)
+6. Milestone 1 container changes alter builtin behaviour (`mj-raw`, `mj-hero`
+   under `mj-wrapper`; Tier 2 children counted in shares) while claiming
+   goldens unmoved; scope them to plugin nodes. (CD)
+7. `Gutter` reuse unclear (`Gutter<'a>` carries per child `index`, `total`);
+   `Props` to `Column::new` versus `new_grouped`; `Group::new` takes
+   `Option<&str>`; whether comments count in `ChildPos`. (IR, CD)
+8. `containerWidth` precision: `container_width: u32` truncates; mjml passes
+   fractional px (`321.9816px`). Accept the divergence or carry the exact
+   value. (CD)
+9. Process ownership: per message `RefCell` in the bridge versus a render long
+   `Mutex` in `HostHandle`; which type implements `HostBridge`. (IR, CD)
+10. `serde_json` as a normal codegen dependency links into wasm (it is only a
+    dev dependency of `mjmx-wasm`); needs a feature gate or a measurement.
+    (CD, IR nit)
+11. Fragment spans overlap document spans; membership in `fragment_spans`
+    cannot tell them apart. Offset fragment spans or tag by arena address.
+    (IR, CD)
+12. `classesDefault` for builtins needs a parent in `Semantic::attribute`,
+    which has none; the builtin golden cannot pass as written. Snapshot key
+    order from `HashMap`s. (IR, CD)
+13. Head: `mj-image` also emits head CSS (`image.rs:70`, its `headStyle`);
+    `ComponentCx::add_style` bucket placement; `headStyle` and
+    `componentsHeadStyle` are not `HeadData` fields; `Semantic` has no mutable
+    head; when `head` is sent (before `document.rs:219`); a function passed to
+    `add('headStyle', ...)` cannot cross JSON. (IR, CD)
+14. Public signatures: umbrella entry points taking a host, codegen
+    `render_document*`, `HostHandle` API (enumerate tags, dependencies,
+    ending set), `LintPlugins` field types and relation to `registered`,
+    `format_with` (formatter's own `is_ending_tag` check at `lib.rs:127`), a
+    preprocess callback in the transformer's `IncludeOptions`, which crates
+    depend on the host crate. (IR, CD)
+15. Config reach: the spawn passes only `projectDir`, so `--config <file>` and
+    `--use-mjmlconfig-options` never reach the host; Rust cannot evaluate
+    `.mjmlconfig.js` to decide "no packages, no host" or the `options`
+    warning; precedence when both files exist; child working directory
+    matters because `mjml-core` auto loads from `process.cwd()`. (IR, CD)
+16. Files table missing: root and member `Cargo.toml`s, `body.rs`,
+    `custom.rs`, codegen `lib.rs`, dev server `lib.rs`, LSP parse sites
+    `analysis.rs:350,433`, transformer API, `custom_components.rs`, a hashing
+    crate for the script name. (IR, CD)
+17. Milestone 5 maps to no section; snapshot accessors, plugin head names for
+    `build_with_fonts`, and the `head` write path have no milestone. (CD)
+18. Tests: corpus test runs under `cargo test --workspace` and fails when Node
+    exists but fixtures are not installed; no fixture generator; fidelity
+    fixtures need named packages and a layout; missing edge cases (head write
+    key, sourcemap refusal, linter negatives, fragment relabel, bad ids,
+    version rejection, runtime lookup, options warning, no host start,
+    restart). (IR, CD)
+19. "documented" points to no document (lines 434, 472, 480). (ST)
+
+## Nits
+
+`$id` in milestone 2 before `host_nodes`; media query brace conversion and
+first wins versus overwrite; spans for errors with an empty `host_stack`;
+`ParseOptions` lifetime; `hello` naming a builtin tag; temp script write race
+and child cwd; reversal sections unnamed; `Makefile` recipe and gitignore for
+`fixtures/plugins/node_modules`; comments when `keep_comments` is off; style
+wording (terms for cell and wrapper, "whole", "nil", "There is one flow",
+"shows up as", deadlock heading scope, redundant comment, sentence split, "the
+one mjml uses", "head reply writes", bold run in, "green", "honoured", milestone
+capitalization).
+
+## Round 3 resolution
+
+Status: resolved. All 20 proposed fixes accepted (auto accept) and applied as
+round 4 of the design; nothing contested or escalated.
+
+- Blockers: arena threading names only the two rendering umbrella paths; a
+  plugin child's parent writes only child independent markup and the host arm
+  writes the rest of the wrapper.
+- Milestone 0: `cell_for`, `Cell<'a>`, Tier 1 cells via `custom_cell`, Tier 2
+  unchanged, a byte snapshot commit (HTML and source maps) as the gate.
+- `plugins` cargo feature keeps `serde_json` and the host arm out of wasm.
+- `base_offset` makes fragment spans disjoint; `container_width_exact` carries
+  mjml's fractional width; `SectionGutter`; comment counting in `ChildPos`.
+- `classesDefault` for builtins split out as a separate gap; plugin nodes get
+  it through `mj_class_stack`.
+- Head: `mj-image` joins the move; `HeadOverrides`; `head` sent before the
+  breakpoint is set; host evaluates `headStyle` functions.
+- Full public signatures, `HostHandle` and `HostSession` ownership,
+  `LintPlugins` replacing `registered`, transformer preprocess callback, config
+  passed to the host, `docs/plugins.md`, complete file table, executable test
+  plan, milestone 5 content.
+
+# Round 4
+
+Target: `docs/design/mjml-plugin-host.md`, lines 72 to 731. Reviewers:
+implementation readiness (completed, FAIL, 2 blockers, 9 majors, 9 nits),
+codebase details (completed, FAIL, 2 blockers, 14 majors, 8 nits), style
+(completed, no blockers, 3 majors, 20 nits).
+
+Trend: blockers 5, 4, 2, 2. Both reviewers found the same two blockers this
+round, independently. Each round closes the previous findings and opens a new
+layer one level more concrete (round 1 mechanisms, round 2 interfaces, round 3
+signatures, round 4 crate graph, feature gates and struct derives). The plan is
+now 731 lines across ten milestones and about thirty files.
+
+## Blockers
+
+1. **Crate graph contradicts the signatures.** (both; lines 268 to 286, 533 to
+   538, 599 to 603, 625) The umbrella "depends only on codegen's feature" yet
+   takes `&HostSession` and calls `HostSession::preprocess`, both in
+   `mjmx-plugin-host`; `HostBridge` has no `preprocess` and no way to list
+   `hello` tags, which the umbrella needs for `extra_ending` and `LintPlugins`.
+   Either the umbrella depends on the host crate behind the feature, or
+   `HostBridge` gains `preprocess` and `info`.
+2. **Milestone 1 uses feature gated types.** (both; lines 176 to 179, 192, 213,
+   252, 513, 695 to 698) `ChildPos`, `ParentKind` and `head_styles: IndexMap`
+   are used by builtins on the default path in milestone 1, but the plan puts
+   them behind `plugins`, and `indexmap` and `serde` are feature only (codegen
+   has neither today). Making them unconditional reaches wasm, against the
+   "artifact unchanged" claim.
+
+## Majors
+
+3. Milestone 0 drops the cell for leaves outside column and hero: a builtin or
+   Tier 1 leaf under a Tier 2 container (`ComponentCx::render_children`) or
+   under `mj-body`; napi and wasm callback components share the path. No
+   existing test covers it, so the byte snapshot will not catch it. (both)
+4. Tracing the moved `<td>`: wrapping `render_element` in another `traced`
+   double records the element and changes `.map.json`; needs a named
+   `pub(crate)` helper that writes the cell inside the existing `traced`.
+   (both)
+5. Allocator path: `render_source` and `render_with_sourcemap` call exactly the
+   `render_document*` functions the plan says stay unchanged. (CD)
+6. `ChildPos` has no route into the host arm: `render_element` and `dispatch`
+   take no position. (IR)
+7. `HeadOverrides`: `title` (`document.rs:229`), `preview` (`body.rs:47`) and
+   `breakpoint` (`ctx.breakpoint`, used by `navbar.rs:57`, `image.rs`) are read
+   outside `head.rs`; parsing and shapes for each key, precedence against
+   `<mj-breakpoint>`, `<mj-title>`, `<mj-font>`; whether `head` is sent with no
+   plugin head nodes; no test for an accepted key. (both)
+8. `HeadOut` merged at reply time breaks mjml order for nesting: a builtin
+   rendered through `renderNode` inside a plugin registers its head style
+   before the plugin's own, which mjml registers at construction. (IR)
+9. Sourcemap with a host has no entry point or signature; `HostBridge` cannot
+   report loaded preprocessors. (both)
+10. Undefined types and broken derives: `RenderedDocument`, `HostConfig`,
+    return types of the umbrella functions; `format_with` against a formatter
+    that takes `&Document` and a `FormatOptions` used in CLI, LSP, napi, wasm;
+    `IncludeOptions` derives `Debug, Clone, Default` and cannot hold
+    `&dyn Fn`, and has no ending tag field; `serde` and indexmap's `serde`
+    feature missing; `HostReply` has no `Deserialize`. (both)
+11. `renderNode { id }` in milestone 3 needs `&'a str` for `Gutter` and
+    `Group::new` before the arena reaches `RenderContext` in milestone 4;
+    `ctx.gutter` is not a field. (CD)
+12. Media query overwrite against first wins `add_media_query`. (both)
+13. Linter: the walker passes only `parent: Option<MjmlTag>`, so a plugin
+    parent's tag is not available; severity of type errors (no builtin value
+    check exists, the linter never sees `validation_level`); attributes outside
+    `allowed`; plugin parents without `dependencies`; which set the
+    `<mj-attributes>` row check uses. (both)
+14. Byte snapshot harness: custom components live in another test crate;
+    fixture enumeration; fixtures `render_with_sourcemap` refuses; regeneration.
+    (both)
+15. `make wasm` does not check size; no baseline. (both)
+16. "No config, byte identical to a build without the feature" is untestable in
+    one binary, and workspace feature unification turns `plugins` on for every
+    test under `cargo test --workspace`, so the feature off path loses
+    coverage. (CD)
+17. Style: "the rest of the row above" ambiguous; float format equivalence
+    unbounded; `custom_components.rs` "aims for none" against "unchanged".
+    (ST)
+
+## Nits
+
+Off by one line references (`analysis.rs` 351, 434; `document.rs:220`;
+`section.rs` class at 195, 232; `group.rs:101`); unlisted `container_width`
+writers; workspace members already cover the crate; `Cell` module; comment
+counting differs from today's `Gutter.total`; `type="css"` and `type="html"`
+includes are not preprocessed; partial spans against the fragment test;
+`preflight` should depend on `plugin-fixtures`; owned strings to arena;
+`RenderContext::new` is public; `hello` tags missing from the linter set from
+milestone 2 to 7; V5 rounding in the group width; host respawn inside
+`session()`; style wording (20 items).
+
+# Milestone 0 plan, round 1
+
+Target: `docs/design/mjml-plugin-host-m0.md`, the first per milestone plan
+(chosen after round 4 in place of growing the architecture doc). Reviewers:
+implementation readiness (FAIL, 2 blockers, 4 majors, 4 nits), codebase
+details (FAIL, 2 blockers, 5 majors, 4 nits), style (no blockers, 5 majors,
+9 nits). Both technical reviewers verified the core premise in all ten leaves.
+
+Blockers: `make preflight` fails on dead code (`render_bare`,
+`writes_parent_cell`, `CellMode::Skip` have no non test caller; clippy runs with
+`-D warnings`); the main test cannot run (column output does not start with
+`<td`, a reused context changes carousel and navbar ids, column narrows the
+width).
+
+Majors: four leaves share the cell's `</td>` with inner closing markup
+(`image.rs:133`, `button.rs:170`, `table.rs:113`, `accordion.rs:136`); second
+cases tested attributes that do not touch the cell; the one shot test could not
+fail; no test harness; architecture doc sections still describe the rejected
+approach; goal wider than the tests; byte identity basis unstated; an unchecked
+premise listed as fact; wasm size claim unmeasured.
+
+## Resolution
+
+Status: resolved, all fixes accepted (auto accept) and applied as round 2 of
+the plan: `cfg_attr(not(test), expect(dead_code))` on the three items; a
+`render_both` helper rendering the leaf alone in two fresh contexts; split
+literals listed; cell attribute cases; real one shot and edge case tests; a
+step 5 for the architecture doc; narrowed goal; byte identity grounded in the
+guards and the source map offset tests; verified line table; wasm size
+recorded in step 4.
+
+# Milestone 0 plan, round 2
+
+Reviewers: implementation readiness (FAIL, 1 blocker, 4 majors, 5 nits),
+codebase details (FAIL, 2 blockers, 3 majors, 5 nits). Both verified every line
+in the leaf table and that the end state compiles and passes clippy.
+
+Blockers: steps 1 and 2 failed their own clippy gate (dead `take_cell_mode`,
+unread `cell_mode`, `Skip` unconstructed in the test build before step 3); no
+check proved byte identity (`sourcemap.rs` compares two renders of one build,
+goldens are semantic). Majors: step 5 architecture doc edits ambiguous and
+partly destructive; wasm size step misplaced with no file or criterion; the
+"not a leaf" test had no fixture or observable assertion; milestone 1 lost its
+byte gate. Context note from both: CLAUDE.md calls the V4 goldens a byte
+identical gate, but `golden.rs` compares semantically.
+
+## Resolution
+
+Status: resolved, all fixes accepted (auto accept) and applied as round 3: one
+code checkpoint; a byte check rendering every fixture at V4 and V5 before and
+after with `diff -r`; exact in place architecture doc edits, with milestone 1
+reusing the byte check; wasm size of `pkg/web/mjmx_wasm_bg.wasm` before and
+after, 1,024 byte stop threshold; `Frame` test container with observable
+assertions; helper API details, per leaf sources, all four literal splits.
