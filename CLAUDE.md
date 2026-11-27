@@ -67,7 +67,7 @@ Phase 3 — surfaces: M11 wasm + napi · M12 language-server · M13 dev-server.
 All of the above is **complete**, plus css-class, HTTP include loader (opt-in), v3→v4
 migrate, `mjmx lsp`, incremental LSP sync, wasm-opt, CSS inlining, and
 `<mj-html-attributes>` (see below). Rendering parity has **no known divergences** from
-mjml 4.18.0 across 79 fixtures / 81 golden tests — a 2026-07-22 audit found three real
+mjml 4.18.0 across 86 fixtures / 82 V4 golden tests (plus 10 V5) — a 2026-07-22 audit found three real
 divergences (mj-raw dropped/mis-wrapped in scaffolding parents; `<mj-html-attributes>`
 silently unimplemented; a suspected bare-attribute divergence), and all three are now
 fixed or resolved with a real-mjml golden fixture each (`mj_raw_in_{column,group,section,
@@ -105,8 +105,10 @@ silently changes its HTML on upgrade is unusable in a pipeline that diffs output
   `is_v5()` helper that render sites branch on (so a future `V6` does not silently inherit
   V4 at every call site). Carried on `RenderOptions.compat`, threaded to CLI
   (`--mjml-version 4|5`, default 5), wasm (`mjmlVersion?: 4 | 5`) and napi (same).
-- **V4 is frozen**: it is the 4.18.0 behaviour mjmx shipped before 5.x, and the 78 golden
-  tests are its byte-identical regression gate. Every V5 change is gated on `is_v5()` so
+- **V4 is frozen**: it is the 4.18.0 behaviour mjmx shipped before 5.x, and the 82 golden
+  tests are its regression gate. They compare **semantically** (`mjmx-html-compare`), not
+  byte for byte; byte identity of V4 output is checked separately by rendering every
+  fixture before and after a change and diffing the files. Every V5 change is gated on `is_v5()` so
   V4 output never moves. Every V5 behaviour was **verified byte-for-byte against real
   `mjml@5.4.0` output** (via `npm pack` / running the package), never the upgrade guide —
   the guide was wrong twice (see "verified non-changes" below).
