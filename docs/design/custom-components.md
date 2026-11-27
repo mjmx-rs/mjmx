@@ -28,6 +28,11 @@ and `mjmx::render_with_components` / `render_file_with_components` (the trait, r
 
 ## Problem
 
+> **Update (2026-11):** `.mjmlconfig` packages now run, unmodified, through the plugin
+> host, which loads them in the user's Node (`docs/plugins.md`,
+> `mjml-plugin-host.md`). The won't port reasoning below still describes why mjmx does
+> not reimplement `mjml-core` in Rust; the host runs the real one instead.
+
 mjml lets a document use third-party components declared in `.mjmlconfig`:
 
 ```json
@@ -58,8 +63,9 @@ versions and documents, instead of chasing mjml's internals.
 
 ## Non-goals
 
-- Loading or executing `.mjmlconfig` `packages`. A component written against
-  `mjml-core` will **not** run here; it must be rewritten against mjmx's context.
+- Loading or executing `.mjmlconfig` `packages` *in this ABI*. A component written
+  against `mjml-core` does not run through `ComponentCx` directly; since 2026-11 the
+  plugin host runs it in Node instead (`docs/plugins.md`).
 - Bug-for-bug compatibility with `mjml-core`'s component base classes.
 - Custom components that participate in the responsive column / ghost-table
   **layout** machinery (custom tag containing `mj-column`s). Deferred — see

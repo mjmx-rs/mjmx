@@ -41,7 +41,7 @@ WASM_OPT_FLAGS ?= -Oz
 
 BENCH_DIR := benches/perf
 
-.PHONY: help build release run test check fmt fmt-check clippy lint doc clean ci preflight coverage coverage-html hooks napi napi-test wasm wasm-tools wasm-opt wasm-release wasm-test lsp lsp-test cli-lsp-test bench bench-write
+.PHONY: help build release run test check fmt fmt-check clippy lint doc clean ci preflight coverage coverage-html hooks napi napi-test wasm wasm-tools wasm-opt wasm-release wasm-test lsp lsp-test cli-lsp-test bench bench-write plugin-fixtures plugin-goldens plugin-test runtime-tools plugin-runtimes
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-14s\033[0m %s\n", $$1, $$2}'
@@ -55,8 +55,10 @@ release: ## Build the workspace in release mode
 run: ## Run the mjmx CLI (ARGS=...)
 	$(CARGO) run -p mjmx-cli -- $(ARGS)
 
-test: ## Run all workspace tests
+test: ## Run all workspace tests, plus the network include feature paths
 	$(CARGO) test --workspace
+	$(CARGO) test -p mjmx --features http-loader,plugins
+	$(CARGO) test -p mjmx-cli --features http-loader
 
 check: ## Type-check the workspace and all targets
 	$(CARGO) check --workspace --all-targets
@@ -69,6 +71,7 @@ fmt-check: ## Check formatting without writing changes
 
 clippy: ## Run clippy with warnings denied
 	$(CARGO) clippy --workspace --all-targets -- -D warnings
+	$(CARGO) clippy -p mjmx -p mjmx-cli --all-targets --features mjmx/http-loader,mjmx/plugins,mjmx-cli/http-loader -- -D warnings
 
 lint: fmt-check clippy ## Run fmt-check and clippy
 
@@ -156,9 +159,38 @@ bench-write: ## Run the benchmark and splice the table into README.md
 
 ci: lint test ## Run lint and test (CI entrypoint)
 
+PLUGIN_FIXTURES := fixtures/plugins
+PLUGIN_INSTALL := $(PLUGIN_FIXTURES)/node_modules/.package-lock.json
+
+# npm writes node_modules/.package-lock.json on install, so a newer lock file means
+# the install is stale and `npm ci` runs again.
+$(PLUGIN_INSTALL): $(PLUGIN_FIXTURES)/package-lock.json
+	cd $(PLUGIN_FIXTURES) && npm ci --silent
+	@touch $@
+
+plugin-fixtures: $(PLUGIN_INSTALL) ## Install the pinned mjml and plugin packages the plugin tests use
+
+plugin-goldens: plugin-fixtures ## Regenerate the plugin goldens from real mjml 5.4.0
+	cd $(PLUGIN_FIXTURES) && node generate.mjs
+
+plugin-test: plugin-fixtures ## Plugin host, CLI, dev server and LSP tests against real Node (no skipping)
+	MJMX_REQUIRE_NODE=1 $(CARGO) test -p mjmx-plugin-host -p mjmx-cli -p mjmx-dev-server -p mjmx-language-server
+
 # The project has no CI. `preflight` is the pre-push gate: everything `ci` runs,
-# plus the two node smoke tests that live outside `cargo test --workspace`.
-preflight: lint test napi-test wasm-test ## Full local gate — run before every push
+# plus the node smoke tests and plugin tests that need a real Node. The first run
+# on a clone installs the plugin fixtures with `npm ci`, which needs the network.
+runtime-tools: ## Verify Bun and Deno are on PATH (the plugin runtime tests need both)
+	@command -v bun >/dev/null 2>&1 || { \
+	  echo "bun not found; install with: brew install bun (or https://bun.sh)" >&2; \
+	  exit 1; }
+	@command -v deno >/dev/null 2>&1 || { \
+	  echo "deno not found; install with: brew install deno (or https://deno.com)" >&2; \
+	  exit 1; }
+
+plugin-runtimes: runtime-tools plugin-fixtures ## Plugin host and CLI tests under Bun and Deno (no skipping)
+	MJMX_REQUIRE_RUNTIMES=1 $(CARGO) test -p mjmx-plugin-host -p mjmx-cli -- bun deno
+
+preflight: lint test napi-test wasm-test plugin-test plugin-runtimes ## Full local gate — run before every push
 	@echo "preflight: all checks passed"
 
 coverage: ## Per-crate line coverage report (needs `cargo install cargo-llvm-cov`)

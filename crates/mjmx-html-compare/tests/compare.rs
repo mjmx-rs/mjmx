@@ -204,3 +204,60 @@ fn mismatch_message_points_at_the_divergence() {
     assert!(msg.contains("text differs"), "message: {msg}");
     assert!(msg.contains("div > p"), "path breadcrumb missing: {msg}");
 }
+
+#[test]
+fn conditional_comment_whitespace_at_tag_boundaries_is_insignificant() {
+    let compact =
+        "<p><!--[if mso]><table ><tr><td><w:anchorlock/> Two </td></tr></table><![endif]--></p>";
+    let indented = "<p><!--[if mso]>\n  <table>\n    <tr>\n      <td>\n        <w:anchorlock />\n        Two\n      </td>\n    </tr>\n  </table><![endif]--></p>";
+    assert!(compare(compact, indented).is_ok());
+}
+
+#[test]
+fn conditional_comment_content_still_has_to_match() {
+    let a = "<p><!--[if mso]><table><tr><td>One</td></tr></table><![endif]--></p>";
+    let b = "<p><!--[if mso]><table><tr><td>Two</td></tr></table><![endif]--></p>";
+    assert!(compare(a, b).is_err());
+}
+
+#[test]
+fn plain_comment_spacing_at_tag_boundaries_still_counts() {
+    assert!(compare("<p><!-- a <b> --></p>", "<p><!-- a<b> --></p>").is_err());
+}
+
+#[test]
+fn style_whitespace_at_css_token_boundaries_is_insignificant() {
+    let compact = "<style>@media (max-width:480px),(max-device-width:480px) { .a .b,[class=\"x\"] [class=\"y\"]{display:none!important} }</style>";
+    let beautified = "<style>\n  @media (max-width:480px), (max-device-width:480px) {\n    .a .b, [class=\"x\"] [class=\"y\"] {\n      display: none !important\n    }\n  }\n</style>";
+    assert!(compare(compact, beautified).is_ok());
+}
+
+#[test]
+fn style_descendant_spaces_still_count() {
+    assert!(
+        compare(
+            "<style>.a .b{color:red}</style>",
+            "<style>.a.b{color:red}</style>"
+        )
+        .is_err()
+    );
+    assert!(
+        compare(
+            "<style>.a :hover{color:red}</style>",
+            "<style>.a:hover{color:red}</style>"
+        )
+        .is_err()
+    );
+    assert!(
+        compare(
+            "<style>.a{color:red}</style>",
+            "<style>.a{color:blue}</style>"
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn text_outside_style_keeps_its_spacing() {
+    assert!(compare("<p>a , b</p>", "<p>a, b</p>").is_err());
+}

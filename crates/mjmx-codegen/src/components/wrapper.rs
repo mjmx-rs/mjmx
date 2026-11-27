@@ -19,8 +19,12 @@ use std::fmt::Write;
 use crate::components::Section;
 use crate::components::background::Background;
 use crate::components::css_class::{class_attr, css_class, suffix_css_classes};
-use crate::context::RenderContext;
-use crate::render::{Render, RenderResult, STYLE_CAPACITY, push_decl, render_children};
+use crate::context::{ParentKind, RenderContext};
+use crate::custom::{ChildPos, Layout};
+use crate::render::{
+    Render, RenderResult, STYLE_CAPACITY, gutter_refusal, is_plugin_child, push_decl,
+    render_children, render_element,
+};
 
 /// Renderer for `<mj-wrapper>`.
 pub struct Wrapper<'a> {
@@ -130,26 +134,69 @@ impl<'a> Wrapper<'a> {
             "<!--[if mso | IE]><table role=\"presentation\" border=\"0\" cellpadding=\"0\" cellspacing=\"0\"><![endif]-->",
         );
 
+        // Sections and plugin tags, mjml's `nonRawSiblings` for the wrapper's children.
+        let mut count = 0u32;
+        let mut total_children = 0u32;
+        let mut first_plugin = None;
+        for el in self.element.element_children() {
+            total_children += 1;
+            if is_plugin_child(el, ctx) {
+                first_plugin = first_plugin.or(Some(el));
+                count += 1;
+            } else if el.tag == MjmlTag::MjSection {
+                count += 1;
+            }
+        }
+        let count = count.max(1);
+        if let Some(plugin) = first_plugin
+            && ctx.options.compat.is_v5()
+            && ctx
+                .semantic
+                .attribute(self.element, "gutter", None)
+                .is_some()
+        {
+            return Err(gutter_refusal(plugin));
+        }
+        let mut child_index = 0u32;
+
         let saved = ctx.container_width;
         ctx.container_width = box_width;
-        render_children(self.element, ctx, buf, |child, ctx, buf| {
-            // Only sections are wrapped; any other element child is skipped.
-            if child.tag != MjmlTag::MjSection {
-                return Ok(());
-            }
-            // mjml's `renderWrappedChildren`: the ghost cell carries the *section*
-            // child's `css-class`, suffixed with `-outlook`.
-            let ghost_class = suffix_css_classes(css_class(ctx, child).as_deref(), "outlook");
-            let _ = write!(
-                buf,
-                "<!--[if mso | IE]><tr><td class=\"{ghost_class}\" width=\"{width}px\" ><![endif]-->"
-            );
-            crate::render::traced(child, ctx, buf, |ctx, buf| {
-                Section::new(child).render(ctx, buf)
-            })?;
-            buf.push_str("<!--[if mso | IE]></td></tr><![endif]-->");
-            Ok(())
-        })?;
+        render_children(
+            self.element,
+            ParentKind::Layout,
+            ctx,
+            buf,
+            |child, ctx, buf| {
+                let index = child_index;
+                child_index += 1;
+                // A plugin child writes mjml's wrapper cell itself, from its position.
+                if is_plugin_child(child, ctx) {
+                    ctx.child_pos = Some(ChildPos {
+                        index,
+                        sibling: total_children,
+                        non_raw_siblings: count,
+                        layout: Layout::Wrapper { width },
+                    });
+                    return render_element(child, ctx, buf);
+                }
+                // Only sections are wrapped; any other element child is skipped.
+                if child.tag != MjmlTag::MjSection {
+                    return Ok(());
+                }
+                // mjml's `renderWrappedChildren`: the ghost cell carries the *section*
+                // child's `css-class`, suffixed with `-outlook`.
+                let ghost_class = suffix_css_classes(css_class(ctx, child).as_deref(), "outlook");
+                let _ = write!(
+                    buf,
+                    "<!--[if mso | IE]><tr><td class=\"{ghost_class}\" width=\"{width}px\" ><![endif]-->"
+                );
+                crate::render::traced(child, ctx, buf, |ctx, buf| {
+                    Section::new(child).render(ctx, buf)
+                })?;
+                buf.push_str("<!--[if mso | IE]></td></tr><![endif]-->");
+                Ok(())
+            },
+        )?;
         ctx.container_width = saved;
 
         buf.push_str("<!--[if mso | IE]></table><![endif]-->");

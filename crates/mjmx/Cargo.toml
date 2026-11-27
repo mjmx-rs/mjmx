@@ -21,6 +21,9 @@ default = []
 # `render_file_allow_http`. Off by default — see the security note in
 # `mjmx_transformer::http`.
 http-loader = ["mjmx-transformer/http-loader"]
+# The mjml plugin host's hooks: head plugins and preprocessors. Off by default so the
+# wasm binding, which cannot run a host, does not carry them.
+plugins = ["mjmx-codegen/plugins"]
 
 [dependencies]
 mjmx-allocator.workspace = true

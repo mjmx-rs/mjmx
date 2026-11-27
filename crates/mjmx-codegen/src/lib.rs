@@ -43,13 +43,16 @@ mod head;
 mod render;
 
 pub use context::{MediaQuery, MjmlCompat, RenderContext, RenderOptions, ValidationLevel};
-pub use custom::{ComponentCx, ComponentLookup, ComponentRegistry, CustomComponent};
+pub use custom::{
+    ChildPos, ComponentCx, ComponentLookup, ComponentRegistry, CustomComponent, HeadPluginError,
+    HostNode, Layout, NodeProps, PluginGlobals,
+};
 // Re-exported so a caller can build a `RenderOptions::fonts` table without depending on
 // `mjmx-semantic` directly.
 pub use document::{
     render_document, render_document_with_inline_css,
     render_document_with_inline_css_and_components, render_document_with_sourcemap,
 };
-pub use mjmx_semantic::{FontFace, HtmlAttributeRule};
+pub use mjmx_semantic::{ClassMap, FontFace, HtmlAttributeRule};
 pub use mjmx_sourcemap::{Mapping, SourceMap, Span};
 pub use render::{Render, RenderResult, render_element};

@@ -9,15 +9,20 @@
 use std::fmt::Write;
 use std::ops::Range;
 
+use mjmx_allocator::Allocator;
 use mjmx_ast::{Document, Element};
 use mjmx_diagnostics::Diagnostic;
 use mjmx_semantic::{HtmlAttributeRule, Semantic};
 use mjmx_sourcemap::SourceMap;
+#[cfg(any(test, feature = "plugins"))]
+use mjmx_span::GetSpan;
 use mjmx_syntax::MjmlTag;
 
 use crate::components::Body;
 use crate::context::{RenderContext, RenderOptions};
 use crate::custom::ComponentLookup;
+#[cfg(any(test, feature = "plugins"))]
+use crate::custom::{PluginGlobals, head_node};
 use crate::head::render_head;
 use crate::render::Render;
 
@@ -29,7 +34,7 @@ pub fn render_document<'a>(
     document: &Document<'a>,
     options: &RenderOptions,
 ) -> Result<String, Vec<Diagnostic>> {
-    render_impl(document, options, false, None).map(|rendered| rendered.html)
+    render_impl(document, options, false, None, None).map(|rendered| rendered.html)
 }
 
 /// [`render_document`], also returning the two head buckets that codegen hands back as
@@ -54,14 +59,16 @@ pub fn render_document_with_inline_css<'a>(
     document: &Document<'a>,
     options: &RenderOptions,
 ) -> Result<(String, Vec<String>, Vec<HtmlAttributeRule>), Vec<Diagnostic>> {
-    render_document_with_inline_css_and_components(document, options, None)
+    render_document_with_inline_css_and_components(document, options, None, None)
 }
 
 /// [`render_document_with_inline_css`] with a custom-component registry.
 ///
 /// A registered tag the parser left as [`MjmlTag::Unknown`] renders through its
 /// [`CustomComponent`](crate::CustomComponent); with `registry` = `None` this is exactly
-/// [`render_document_with_inline_css`].
+/// [`render_document_with_inline_css`]. `allocator` is the arena `document` was parsed
+/// into; with it a plugin's `renderMJML` fragment can be parsed mid render
+/// ([`ComponentCx::render_mjml`](crate::ComponentCx::render_mjml)).
 ///
 /// # Errors
 ///
@@ -70,8 +77,9 @@ pub fn render_document_with_inline_css_and_components<'a>(
     document: &Document<'a>,
     options: &RenderOptions,
     registry: Option<&'a dyn ComponentLookup>,
+    allocator: Option<&'a Allocator>,
 ) -> Result<(String, Vec<String>, Vec<HtmlAttributeRule>), Vec<Diagnostic>> {
-    render_impl(document, options, false, registry)
+    render_impl(document, options, false, registry, allocator)
         .map(|rendered| (rendered.html, rendered.inline_css, rendered.html_attributes))
 }
 
@@ -94,7 +102,7 @@ pub fn render_document_with_sourcemap<'a>(
     document: &Document<'a>,
     options: &RenderOptions,
 ) -> Result<(String, SourceMap), Vec<Diagnostic>> {
-    let rendered = render_impl(document, options, true, None)?;
+    let rendered = render_impl(document, options, true, None, None)?;
     Ok((rendered.html, rendered.sourcemap.unwrap_or_default()))
 }
 
@@ -181,6 +189,7 @@ fn render_impl<'a>(
     options: &RenderOptions,
     sourcemap: bool,
     registry: Option<&'a dyn ComponentLookup>,
+    allocator: Option<&'a Allocator>,
 ) -> Result<Rendered, Vec<Diagnostic>> {
     let root = document.root_element().ok_or_else(|| {
         vec![
@@ -212,6 +221,9 @@ fn render_impl<'a>(
     if let Some(registry) = registry {
         ctx.set_components(registry);
     }
+    if let Some(allocator) = allocator {
+        ctx.set_allocator(allocator);
+    }
     if sourcemap {
         ctx.enable_sourcemap();
     }
@@ -227,6 +239,14 @@ fn render_impl<'a>(
         ctx.dir = dir.to_string();
     }
     let title = ctx.semantic.head().title.clone().unwrap_or_default();
+
+    // mjml runs the head before the body, so head plugins see the final breakpoint
+    // and their handlers have run before any body plugin renders.
+    #[cfg(any(test, feature = "plugins"))]
+    if let Some(registry) = registry {
+        ctx.class_map = ctx.semantic.class_map();
+        run_head_plugins(root, registry, &ctx).map_err(|d| vec![d])?;
+    }
 
     // Pass 1: render the body, collecting head requirements into `ctx`.
     let mut body_buf = String::with_capacity(body_capacity(document));
@@ -384,6 +404,44 @@ fn merge_outlook_conditionals(html: &str) -> (String, Vec<Range<usize>>) {
 /// Find the `<mj-body>` child of the `<mjml>` root.
 fn body_element<'a>(root: &'a Element<'a>) -> Option<&'a Element<'a>> {
     root.element_children().find(|el| el.tag == MjmlTag::MjBody)
+}
+
+/// Run the registered head plugins that are direct children of `<mj-head>`, in order,
+/// once, skipped when there are none. A failure is labelled on the head plugin that
+/// failed, else on `<mj-head>`.
+#[cfg(any(test, feature = "plugins"))]
+fn run_head_plugins<'a>(
+    root: &'a Element<'a>,
+    registry: &'a dyn ComponentLookup,
+    ctx: &RenderContext<'a>,
+) -> Result<(), Diagnostic> {
+    let Some(head) = root.element_children().find(|el| el.tag == MjmlTag::MjHead) else {
+        return Ok(());
+    };
+    let head_tags = registry.head_tags();
+    let elements: Vec<&Element<'a>> = head
+        .element_children()
+        .filter(|el| el.tag == MjmlTag::Unknown && head_tags.contains(&el.raw_tag.as_str()))
+        .collect();
+    if elements.is_empty() {
+        return Ok(());
+    }
+    let nodes: Vec<_> = elements.iter().map(|el| head_node(el, ctx)).collect();
+    let globals = PluginGlobals {
+        breakpoint: ctx.breakpoint,
+        classes: &ctx.class_map,
+    };
+    registry.run_head_plugins(&nodes, &globals).map_err(|err| {
+        let mut diag = err.diagnostic;
+        if diag.labels.is_empty() {
+            let span = err
+                .index
+                .and_then(|i| elements.get(i))
+                .map_or_else(|| head.span(), |el| el.span());
+            diag = diag.with_label(span, "head plugin");
+        }
+        diag
+    })
 }
 
 #[cfg(test)]

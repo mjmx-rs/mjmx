@@ -1,0 +1,24 @@
+<mjml><mj-body>
+  <mj-section>
+    <mj-cell css-class="c1"><mj-text>beside</mj-text></mj-cell>
+    <mj-column><mj-text>column</mj-text></mj-column>
+  </mj-section>
+  <mj-section>
+    <mj-group>
+      <mj-cell width="150px"><mj-text>px</mj-text></mj-cell>
+      <mj-cell width="50%"><mj-text>pct</mj-text></mj-cell>
+      <mj-cell><mj-text>none</mj-text></mj-cell>
+      <mj-cellcol><mj-text>col</mj-text></mj-cellcol>
+    </mj-group>
+  </mj-section>
+  <mj-wrapper padding="10px 30px">
+    <mj-cell css-class="w"><mj-text>wrapped</mj-text></mj-cell>
+  </mj-wrapper>
+  <mj-hold>
+    <mj-column><mj-text>a</mj-text></mj-column>
+    <mj-column><mj-text>b</mj-text></mj-column>
+  </mj-hold>
+  <mj-hold>
+    <mj-group><mj-column><mj-text>g</mj-text></mj-column></mj-group>
+  </mj-hold>
+</mj-body></mjml>

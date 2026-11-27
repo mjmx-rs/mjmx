@@ -17,8 +17,9 @@
 use mjmx_allocator::Allocator;
 
 pub use mjmx_codegen::{
-    ComponentCx, ComponentLookup, ComponentRegistry, CustomComponent, FontFace, Mapping,
-    MjmlCompat, RenderContext, RenderOptions, SourceMap, Span, ValidationLevel,
+    ChildPos, ClassMap, ComponentCx, ComponentLookup, ComponentRegistry, CustomComponent, FontFace,
+    HeadPluginError, Layout, Mapping, MjmlCompat, PluginGlobals, RenderContext, RenderOptions,
+    SourceMap, Span, ValidationLevel,
 };
 pub use mjmx_css_inline::{
     InlineOptions, PreserveTag, SUPPORTED_OPTIONS, refusal, unsupported_option,
@@ -111,6 +112,42 @@ pub fn render_file_with_components(
     .map(|(html, _)| html)
 }
 
+/// [`render_with_components`], keeping the diagnostics that did not stop the render.
+///
+/// # Errors
+///
+/// As [`render`].
+pub fn render_with_components_diagnostics(
+    source: &str,
+    options: &RenderOptions,
+    registry: &dyn ComponentLookup,
+) -> Result<(String, Vec<Diagnostic>), Vec<Diagnostic>> {
+    render_source_with(
+        source,
+        options,
+        &mjmx_transformer::LocalLoader,
+        Some(registry),
+    )
+}
+
+/// [`render_file_with_components`], keeping the diagnostics that did not stop the render.
+///
+/// # Errors
+///
+/// As [`render_file`].
+pub fn render_file_with_components_diagnostics(
+    path: &std::path::Path,
+    options: &RenderOptions,
+    registry: &dyn ComponentLookup,
+) -> Result<(String, Vec<Diagnostic>), Vec<Diagnostic>> {
+    render_file_with(
+        path,
+        options,
+        &mjmx_transformer::LocalLoader,
+        Some(registry),
+    )
+}
+
 /// [`render_with_diagnostics`] with the loader — and, for a file render, the include
 /// base directory — chosen by the caller.
 ///
@@ -125,8 +162,40 @@ fn render_source(
     base: Option<&Path>,
     registry: Option<&dyn ComponentLookup>,
 ) -> Result<(String, Vec<Diagnostic>), Vec<Diagnostic>> {
+    // mjml's preprocessors run on the raw source before it is parsed; when they ran,
+    // they run on every included mjml partial too.
+    #[cfg(feature = "plugins")]
+    let preprocessed = match registry.and_then(|r| r.preprocess(source)) {
+        Some(Ok(text)) => Some(text),
+        Some(Err(diag)) => return Err(vec![diag]),
+        None => None,
+    };
+    #[cfg(feature = "plugins")]
+    let source = preprocessed.as_deref().unwrap_or(source);
+    #[cfg(feature = "plugins")]
+    let partial_hook = |text: &str| -> Result<String, Diagnostic> {
+        match registry.and_then(|r| r.preprocess(text)) {
+            Some(result) => result,
+            None => Ok(text.to_string()),
+        }
+    };
+    #[cfg(feature = "plugins")]
+    let preprocess: Option<&mjmx_transformer::Preprocess<'_>> = preprocessed
+        .as_ref()
+        .map(|_| &partial_hook as &mjmx_transformer::Preprocess<'_>);
+    #[cfg(not(feature = "plugins"))]
+    let preprocess: Option<&mjmx_transformer::Preprocess<'_>> = None;
+
     let allocator = Allocator::new();
-    let parsed = mjmx_parser::parse(source, &allocator);
+    // A registered component may declare a raw-content body (mjml's `endingTag`).
+    let ending = registry.map(|r| r.ending_tags()).unwrap_or_default();
+    let parsed = mjmx_parser::parse_with(
+        source,
+        &allocator,
+        &mjmx_parser::ParseOptions {
+            extra_ending: &ending,
+        },
+    );
     if !parsed.errors.is_empty() {
         return Err(parsed.errors);
     }
@@ -162,6 +231,7 @@ fn render_source(
                             }
                         })
                         .collect(),
+                    preprocess,
                 };
                 if include_opts.sandbox {
                     soft.extend(include_root_warnings(&include_opts.roots));
@@ -197,7 +267,10 @@ fn render_source(
     match options.validation_level {
         ValidationLevel::Skip => {}
         level => {
-            let lint_diags = mjmx_linter::lint_with_components(&document, &registered);
+            let head_plugins: std::collections::BTreeSet<&str> = registry
+                .map(|r| r.head_tags().into_iter().collect())
+                .unwrap_or_default();
+            let lint_diags = mjmx_linter::lint_with_plugins(&document, &registered, &head_plugins);
             if level == ValidationLevel::Strict && has_errors(&lint_diags) {
                 return Err(lint_diags);
             }
@@ -206,7 +279,12 @@ fn render_source(
     }
 
     let (html, inline_css, html_attributes) =
-        mjmx_codegen::render_document_with_inline_css_and_components(&document, options, registry)?;
+        mjmx_codegen::render_document_with_inline_css_and_components(
+            &document,
+            options,
+            registry,
+            Some(&allocator),
+        )?;
     // mjml's order: the cheerio `htmlAttributes` pass runs *before* juice, so an
     // added attribute can be a selector target for the inliner that follows.
     let html = apply_html_attributes(html, &html_attributes);
@@ -520,6 +598,25 @@ pub fn render_file_allow_http_with_diagnostics(
     )
 }
 
+/// `render_file_allow_http_with_diagnostics`, with `registry`'s components.
+///
+/// # Errors
+///
+/// As `render_file_allow_http`.
+#[cfg(feature = "http-loader")]
+pub fn render_file_allow_http_with_components_diagnostics(
+    path: &std::path::Path,
+    options: &RenderOptions,
+    registry: &dyn ComponentLookup,
+) -> Result<(String, Vec<Diagnostic>), Vec<Diagnostic>> {
+    render_file_with(
+        path,
+        options,
+        &mjmx_transformer::CombinedLoader::new(),
+        Some(registry),
+    )
+}
+
 /// The shared body of [`render_file`] and `render_file_allow_http`:
 /// read → parse → resolve includes with `loader` → render.
 fn render_file_with(
@@ -559,12 +656,46 @@ fn render_file_with(
 /// Returns every parse [`Diagnostic`] if `source` is malformed; a well-formed
 /// document always formats successfully.
 pub fn format(source: &str, options: &FormatOptions) -> Result<String, Vec<Diagnostic>> {
+    format_ending(source, options, &[])
+}
+
+/// [`format`], keeping the body of each of `registry`'s ending tags (a plugin's
+/// `endingTag`) verbatim. One list drives both the parse and the printer, so a body
+/// is never split into elements. Preprocessors never run: formatting is source to
+/// source.
+///
+/// # Errors
+///
+/// As [`format`].
+pub fn format_with_components(
+    source: &str,
+    options: &FormatOptions,
+    registry: &dyn ComponentLookup,
+) -> Result<String, Vec<Diagnostic>> {
+    format_ending(source, options, &registry.ending_tags())
+}
+
+fn format_ending(
+    source: &str,
+    options: &FormatOptions,
+    ending: &[&str],
+) -> Result<String, Vec<Diagnostic>> {
     let allocator = Allocator::new();
-    let parsed = mjmx_parser::parse(source, &allocator);
+    let parsed = mjmx_parser::parse_with(
+        source,
+        &allocator,
+        &mjmx_parser::ParseOptions {
+            extra_ending: ending,
+        },
+    );
     if !parsed.errors.is_empty() {
         return Err(parsed.errors);
     }
-    Ok(mjmx_formatter::format(&parsed.document, options))
+    Ok(mjmx_formatter::format_with(
+        &parsed.document,
+        options,
+        ending,
+    ))
 }
 
 /// Migrate MJML **v3** `source` to v4, returning migrated MJML *source*.
@@ -622,5 +753,40 @@ pub fn lint(source: &str) -> Vec<Diagnostic> {
     let parsed = mjmx_parser::parse(source, &allocator);
     let mut diagnostics = parsed.errors;
     diagnostics.extend(mjmx_linter::lint(&parsed.document));
+    diagnostics
+}
+
+/// [`lint`], with `registry`'s tags known: body tags valid in the body, head tags
+/// directly in `<mj-head>`, ending tag bodies parsed raw. With the `plugins` feature,
+/// `registry`'s preprocessors run first, and spans refer to the preprocessed text; a
+/// preprocessor failure is the one diagnostic returned.
+#[must_use]
+pub fn lint_with_components(source: &str, registry: &dyn ComponentLookup) -> Vec<Diagnostic> {
+    #[cfg(feature = "plugins")]
+    let preprocessed = match registry.preprocess(source) {
+        Some(Ok(text)) => Some(text),
+        Some(Err(diag)) => return vec![diag],
+        None => None,
+    };
+    #[cfg(feature = "plugins")]
+    let source = preprocessed.as_deref().unwrap_or(source);
+
+    let allocator = Allocator::new();
+    let ending = registry.ending_tags();
+    let parsed = mjmx_parser::parse_with(
+        source,
+        &allocator,
+        &mjmx_parser::ParseOptions {
+            extra_ending: &ending,
+        },
+    );
+    let body: std::collections::BTreeSet<&str> = registry.names().into_iter().collect();
+    let head: std::collections::BTreeSet<&str> = registry.head_tags().into_iter().collect();
+    let mut diagnostics = parsed.errors;
+    diagnostics.extend(mjmx_linter::lint_with_plugins(
+        &parsed.document,
+        &body,
+        &head,
+    ));
     diagnostics
 }

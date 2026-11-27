@@ -1,0 +1,16 @@
+<mjml><mj-body>
+  <mc-section mc:repeatable="row" background-color="#eeeeee">
+    <mj-column>
+      <mc-text mc:edit="intro">Hello</mc-text>
+      <mc-image src="https://x.test/p.png" mc:edit="hero" />
+    </mj-column>
+    <mj-column>
+      <mc-button href="https://x.test" mc:edit="cta">Go</mc-button>
+    </mj-column>
+  </mc-section>
+  <mj-wrapper background-color="#ffffff" padding="10px">
+    <mc-section css-class="row-wrapped">
+      <mj-column><mc-text>Inside a wrapper</mc-text></mj-column>
+    </mc-section>
+  </mj-wrapper>
+</mj-body></mjml>

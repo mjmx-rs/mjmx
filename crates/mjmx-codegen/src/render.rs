@@ -16,7 +16,7 @@ use crate::components::{
     Accordion, Body, Button, Carousel, Column, Divider, Group, Hero, Image, Navbar, NavbarLink,
     Raw, Section, Social, SocialElement, Spacer, Table, Text, Wrapper,
 };
-use crate::context::{CellMode, RenderContext};
+use crate::context::{CellMode, ParentKind, RenderContext};
 use crate::custom::ComponentCx;
 
 /// The result of rendering: unit on success, a [`Diagnostic`] on failure.
@@ -129,6 +129,29 @@ pub(crate) fn traced<'a, R>(
     result
 }
 
+/// The loop of [`render_children`]: elements to `f`, comments verbatim, text dropped.
+fn each_child<'a>(
+    element: &'a Element<'a>,
+    ctx: &mut RenderContext<'a>,
+    buf: &mut String,
+    mut f: impl FnMut(&'a Element<'a>, &mut RenderContext<'a>, &mut String) -> RenderResult,
+) -> RenderResult {
+    for child in element.children() {
+        match child {
+            Node::Element(el) => f(el, ctx, buf)?,
+            Node::Comment(comment) => {
+                if ctx.options.keep_comments {
+                    buf.push_str("<!--");
+                    buf.push_str(comment.value.as_str());
+                    buf.push_str("-->");
+                }
+            }
+            Node::Text(_) => {}
+        }
+    }
+    Ok(())
+}
+
 /// Render a container's children, giving comments mjml's treatment.
 ///
 /// mjml's parser rewrites every comment into an implicit `<mj-raw>` child of the
@@ -150,26 +173,19 @@ pub(crate) fn traced<'a, R>(
 ///
 /// Honors [`RenderOptions::keep_comments`](crate::RenderOptions::keep_comments): when it
 /// is off, a comment renders to nothing.
+///
+/// `parent` is set on the context for the loop and restored after it, on error too.
 pub(crate) fn render_children<'a>(
     element: &'a Element<'a>,
+    parent: ParentKind,
     ctx: &mut RenderContext<'a>,
     buf: &mut String,
-    mut f: impl FnMut(&'a Element<'a>, &mut RenderContext<'a>, &mut String) -> RenderResult,
+    f: impl FnMut(&'a Element<'a>, &mut RenderContext<'a>, &mut String) -> RenderResult,
 ) -> RenderResult {
-    for child in element.children() {
-        match child {
-            Node::Element(el) => f(el, ctx, buf)?,
-            Node::Comment(comment) => {
-                if ctx.options.keep_comments {
-                    buf.push_str("<!--");
-                    buf.push_str(comment.value.as_str());
-                    buf.push_str("-->");
-                }
-            }
-            Node::Text(_) => {}
-        }
-    }
-    Ok(())
+    let saved = std::mem::replace(&mut ctx.parent, parent);
+    let result = each_child(element, ctx, buf, f);
+    ctx.parent = saved;
+    result
 }
 
 /// Whether an element is a *raw* element in mjml's sense (`isRawElement()`), i.e. one
@@ -222,6 +238,8 @@ fn dispatch<'a>(
         MjmlTag::MjHero => Hero::new(element).render(ctx, buf),
         MjmlTag::MjCarousel => Carousel::new(element).render(ctx, buf),
         MjmlTag::MjAccordion => Accordion::new(element).render(ctx, buf),
+        // mjml's renderMJML parses with `ignoreIncludes`, so a fragment drops them.
+        MjmlTag::MjInclude if ctx.fragment_depth > 0 => Ok(()),
         // An unrecognized tag may be a host-registered custom component (Tier 1). The
         // registry ref is `Copy` (an `Option<&_>`), so reading it here releases the
         // context borrow before `ComponentCx` takes `ctx` mutably; `comp` borrows the
@@ -229,8 +247,19 @@ fn dispatch<'a>(
         MjmlTag::Unknown => {
             let registered = ctx.registry();
             if let Some(comp) = registered.and_then(|reg| reg.get(element.raw_tag.as_str())) {
-                // A Tier 2 container drives its own markup + children (no cell wrap); a
-                // Tier 1 leaf is wrapped in the standard `<td>` cell.
+                // A plugin tag takes its cell from the parent, as an mjml component does:
+                // mjmx writes the column or hero cell, and under a layout parent the
+                // component writes the parent's cell itself (see `ComponentCx::child_pos`).
+                // Otherwise a Tier 2 container drives its own markup + children (no cell
+                // wrap) and a Tier 1 leaf is wrapped in the standard `<td>` cell.
+                if comp.cell_from_parent() {
+                    return match ctx.parent {
+                        ParentKind::Cell => render_custom_in_cell(element, comp, ctx, buf),
+                        ParentKind::Body | ParentKind::Layout => {
+                            render_custom_container(element, comp, ctx, buf)
+                        }
+                    };
+                }
                 return if comp.is_container() {
                     render_custom_container(element, comp, ctx, buf)
                 } else {
@@ -241,6 +270,65 @@ fn dispatch<'a>(
         }
         _ => Err(unsupported(element)),
     }
+}
+
+/// Whether `element` is a plugin child of a layout parent: a registered tag whose
+/// component takes its cell from the parent. mjml counts it in `nonRawSiblings`.
+pub(crate) fn is_plugin_child(element: &Element<'_>, ctx: &RenderContext<'_>) -> bool {
+    element.tag == MjmlTag::Unknown
+        && ctx
+            .registry()
+            .and_then(|reg| reg.get(element.raw_tag.as_str()))
+            .is_some_and(|comp| comp.cell_from_parent())
+}
+
+/// The error for a layout parent with a `gutter` holding a plugin child: mjml passes
+/// the gutter through the plugin's context to its columns, which mjmx cannot send.
+pub(crate) fn gutter_refusal(element: &Element<'_>) -> Diagnostic {
+    Diagnostic::error("a section gutter through a plugin is not supported")
+        .with_label(element.span(), "plugin under a gutter")
+}
+
+/// Render a column or group a plugin container renders through `renderChildren`: no
+/// section around it, `siblings` from mjml's `nonRawSiblings`, the cascaded `width`.
+pub(crate) fn render_layout_child<'a>(
+    element: &'a Element<'a>,
+    siblings: u32,
+    ctx: &mut RenderContext<'a>,
+    buf: &mut String,
+) -> RenderResult {
+    if element.tag == MjmlTag::MjGroup {
+        return traced(element, ctx, buf, |ctx, buf| {
+            Group::new(element, siblings, None).render(ctx, buf)
+        });
+    }
+    let raw = ctx.semantic.attribute(element, "width", None);
+    let width = crate::components::ColumnWidth::resolve(raw, siblings);
+    traced(element, ctx, buf, |ctx, buf| {
+        Column::new(
+            element,
+            width,
+            raw,
+            siblings,
+            crate::components::Gutter::none(),
+        )
+        .render(ctx, buf)
+    })
+}
+
+/// Render an `mj-column` at the top of a plugin's `renderMJML` fragment, as mjml's
+/// `context.processing` does: no section and no `props`, so a column with no `width`
+/// gets mjml's `NaN` share ([`ColumnWidth::Absent`]). The width is the cascaded one.
+pub(crate) fn render_fragment_column<'a>(
+    element: &'a Element<'a>,
+    ctx: &mut RenderContext<'a>,
+    buf: &mut String,
+) -> RenderResult {
+    let raw = ctx.semantic.attribute(element, "width", None);
+    let width = crate::components::ColumnWidth::without_props(raw);
+    traced(element, ctx, buf, |ctx, buf| {
+        Column::new(element, width, raw, 1, crate::components::Gutter::none()).render(ctx, buf)
+    })
 }
 
 /// Render a registered Tier 1 custom component wrapped in the standard leaf `<td>` cell.
@@ -259,25 +347,31 @@ fn dispatch<'a>(
 /// `<td style="font-size:0px;word-break:break-word;">`.
 fn render_custom_in_cell<'a>(
     element: &'a Element<'a>,
-    comp: &dyn crate::custom::CustomComponent,
+    comp: &'a dyn crate::custom::CustomComponent,
     ctx: &mut RenderContext<'a>,
     buf: &mut String,
 ) -> RenderResult {
     use crate::components::css_class::css_class;
 
     let cell = ctx.take_cell_mode();
-    // Resolve the cell attributes from the component's own attributes (no built-in default;
-    // mjml omits an undefined value). `css_class` also folds any `mj-class` css-class in.
-    let align = ctx.semantic.attribute(element, "align", None);
-    let class = css_class(ctx, element);
-    let container_bg = ctx
-        .semantic
-        .attribute(element, "container-background-color", None);
-    let padding = ctx.semantic.attribute(element, "padding", None);
-    let padding_top = ctx.semantic.attribute(element, "padding-top", None);
-    let padding_right = ctx.semantic.attribute(element, "padding-right", None);
-    let padding_bottom = ctx.semantic.attribute(element, "padding-bottom", None);
-    let padding_left = ctx.semantic.attribute(element, "padding-left", None);
+    // Resolve the cell attributes from the component's own attributes, falling back to
+    // its own defaults (mjml's `getAttribute`); mjml omits a value that is still
+    // undefined. `css_class` also folds any `mj-class` css-class in.
+    let attr = |name: &str| {
+        ctx.semantic
+            .attribute(element, name, comp.default_attribute(name))
+    };
+    let align = attr("align");
+    let container_bg = attr("container-background-color");
+    let padding = attr("padding");
+    let padding_top = attr("padding-top");
+    let padding_right = attr("padding-right");
+    let padding_bottom = attr("padding-bottom");
+    let padding_left = attr("padding-left");
+    let class = css_class(ctx, element).or_else(|| {
+        comp.default_attribute("css-class")
+            .map(std::borrow::Cow::Borrowed)
+    });
 
     // Style block, in mjml's key order: background, font-size, padding (+ longhands),
     // word-break. `font-size:0px` and `word-break:break-word` are always present.
@@ -352,11 +446,8 @@ fn render_custom_container<'a>(
 }
 
 /// Whether `element` is a leaf that writes the cell its parent column or hero owns in
-/// mjml: the ten builtin leaves, and a registered Tier 1 custom component.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "first caller: plugin host milestone 3")
-)]
+/// mjml: the ten builtin leaves, a registered Tier 1 custom component, and a plugin tag
+/// under a column or hero.
 fn writes_parent_cell(element: &Element<'_>, ctx: &RenderContext<'_>) -> bool {
     match element.tag {
         MjmlTag::MjText
@@ -372,7 +463,13 @@ fn writes_parent_cell(element: &Element<'_>, ctx: &RenderContext<'_>) -> bool {
         MjmlTag::Unknown => ctx
             .registry()
             .and_then(|reg| reg.get(element.raw_tag.as_str()))
-            .is_some_and(|comp| !comp.is_container()),
+            .is_some_and(|comp| {
+                if comp.cell_from_parent() {
+                    ctx.parent == ParentKind::Cell
+                } else {
+                    !comp.is_container()
+                }
+            }),
         _ => false,
     }
 }
@@ -382,10 +479,6 @@ fn writes_parent_cell(element: &Element<'_>, ctx: &RenderContext<'_>) -> bool {
 ///
 /// The cell mode is set only for leaves, which take it before writing anything, so it
 /// never reaches a container's descendants or a leaf's own children.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "first caller: plugin host milestone 3")
-)]
 pub(crate) fn render_bare<'a>(
     element: &'a Element<'a>,
     ctx: &mut RenderContext<'a>,
@@ -426,8 +519,12 @@ mod tests {
     use mjmx_semantic::Semantic;
 
     use super::*;
+    use crate::components::ColumnWidth;
     use crate::context::RenderOptions;
-    use crate::custom::{ComponentRegistry, CustomComponent};
+    use crate::custom::{
+        ChildPos, ComponentLookup, ComponentRegistry, CustomComponent, HeadPluginError, HostNode,
+        Layout, NodeProps, PluginGlobals,
+    };
 
     const BODY_OPEN: &str = "<mjml><mj-body><mj-section><mj-column>";
     const BODY_CLOSE: &str = "</mj-column></mj-section></mj-body></mjml>";
@@ -643,5 +740,773 @@ mod tests {
             err.message
         );
         assert_eq!(ctx.cell_mode, CellMode::Own);
+    }
+
+    const NEST: &str = "<mjml><mj-body><mj-frame><mj-section><mj-column><mj-text> x </mj-text></mj-column></mj-section><!-- c --><mj-wrapper> a <mj-section></mj-section> b </mj-wrapper><mj-badge /></mj-frame></mj-body></mjml>";
+
+    fn nodes_with(src: &str, keep_comments: bool) -> Vec<(i64, String, String, usize)> {
+        let allocator = Allocator::new();
+        let document = mjmx_parser::parse(src, &allocator).document;
+        let reg = registry();
+        let (semantic, _) = Semantic::build_with_fonts(&document, None);
+        let options = RenderOptions {
+            keep_comments,
+            ..RenderOptions::default()
+        };
+        let mut ctx = RenderContext::new(options, semantic);
+        ctx.set_components(&reg);
+        let mut buf = String::new();
+        let mut cx = ComponentCx::new(find(&document, &[0]), &mut ctx, &mut buf);
+        let mut flat = Vec::new();
+        let mut stack: Vec<_> = cx.child_nodes().into_iter().rev().collect();
+        while let Some(node) = stack.pop() {
+            flat.push((
+                node.id,
+                node.tag.to_string(),
+                node.content.clone(),
+                node.children.len(),
+            ));
+            stack.extend(node.children.into_iter().rev());
+        }
+        flat
+    }
+
+    #[test]
+    fn child_nodes_number_the_subtree_in_pre_order() {
+        let flat = nodes_with(NEST, true);
+        let ids: Vec<_> = flat
+            .iter()
+            .map(|(id, tag, ..)| (*id, tag.as_str()))
+            .collect();
+        assert_eq!(
+            ids,
+            [
+                (0, "mj-section"),
+                (1, "mj-column"),
+                (2, "mj-text"),
+                (-1, "mj-raw"),
+                (3, "mj-wrapper"),
+                (4, "mj-section"),
+                (5, "mj-badge"),
+            ]
+        );
+        assert_eq!(flat[2].2, "x", "ending tag body is trimmed");
+        assert_eq!(flat[3].2, "<!-- c -->");
+        assert_eq!(flat[4].2, "ab", "text runs are trimmed and joined");
+        assert_eq!(flat[0].3, 1);
+    }
+
+    #[test]
+    fn child_nodes_drop_comments_without_keep_comments() {
+        let flat = nodes_with(NEST, false);
+        assert!(flat.iter().all(|(_, tag, ..)| tag != "mj-raw"), "{flat:?}");
+        assert_eq!(flat.len(), 6);
+    }
+
+    #[test]
+    fn child_nodes_carry_the_attribute_layers() {
+        let allocator = Allocator::new();
+        let src = "<mjml><mj-head><mj-attributes><mj-all padding=\"1px\" /><mj-text color=\"red\" /></mj-attributes></mj-head><mj-body><mj-frame><mj-text align=\"left\">x</mj-text></mj-frame></mj-body></mjml>";
+        let document = mjmx_parser::parse(src, &allocator).document;
+        let reg = registry();
+        let mut ctx = context(&document, &reg);
+        let mut buf = String::new();
+        let mut cx = ComponentCx::new(find(&document, &[0]), &mut ctx, &mut buf);
+        let nodes = cx.child_nodes();
+        let attrs = &nodes[0].attrs;
+        assert_eq!(attrs.raw, [("align", "left")]);
+        assert_eq!(attrs.global, [("padding", "1px")]);
+        assert!(
+            attrs
+                .attributes
+                .iter()
+                .any(|(n, v)| *n == "color" && v == "red")
+        );
+    }
+
+    /// Render node `id` through the first body child, from a cell parent at width 321.
+    fn render_node_at(src: &str, id: i64, width: &str) -> (Result<String, Diagnostic>, String) {
+        render_node_with(src, id, width, None)
+    }
+
+    /// [`render_node_at`] with mjml's props for a column or group.
+    fn render_node_with(
+        src: &str,
+        id: i64,
+        width: &str,
+        props: Option<NodeProps>,
+    ) -> (Result<String, Diagnostic>, String) {
+        let allocator = Allocator::new();
+        let document = mjmx_parser::parse(src, &allocator).document;
+        let reg = registry();
+        let mut ctx = context(&document, &reg);
+        ctx.parent = ParentKind::Cell;
+        ctx.container_width = 321;
+        let mut buf = String::new();
+        let mut cx = ComponentCx::new(find(&document, &[0]), &mut ctx, &mut buf);
+        let _ = cx.child_nodes();
+        let result = cx.render_node(id, width, props);
+        assert_eq!(ctx.parent, ParentKind::Cell, "parent restored");
+        assert_eq!(ctx.container_width, 321, "width restored");
+        (result, buf)
+    }
+
+    #[test]
+    fn render_node_is_the_owned_render_without_its_cell() {
+        let src = "<mjml><mj-body><mj-frame><mj-text padding=\"4px\">x</mj-text></mj-frame></mj-body></mjml>";
+        let (bare, written) = render_node_at(src, 0, "600px");
+        let bare = bare.expect("render");
+        assert!(written.is_empty(), "nothing reaches the component's buffer");
+
+        let allocator = Allocator::new();
+        let document = mjmx_parser::parse(src, &allocator).document;
+        let reg = registry();
+        let mut owned = String::new();
+        render_element(
+            find(&document, &[0, 0]),
+            &mut context(&document, &reg),
+            &mut owned,
+        )
+        .expect("owned");
+        assert_owned_is_cell_around_bare(&owned, &bare);
+    }
+
+    #[test]
+    fn render_node_uses_the_container_width() {
+        let src = "<mjml><mj-body><mj-frame><mj-image src=\"https://x.test/i.png\" /></mj-frame></mj-body></mjml>";
+        let (html, _) = render_node_at(src, 0, "300px");
+        let html = html.expect("render");
+        assert!(html.contains("width=\"250\""), "{html}");
+    }
+
+    #[test]
+    fn render_node_refuses_bad_requests() {
+        let src = "<mjml><mj-body><mj-frame><mj-section><mj-column><mj-text>x</mj-text></mj-column></mj-section><mj-badge /></mj-frame></mj-body></mjml>";
+        for (id, width, message) in [
+            (-1, "600px", "no MJML node has id -1"),
+            (9, "600px", "no MJML node has id 9"),
+            (
+                1,
+                "600px",
+                "<mj-column> under a plugin needs a sibling count",
+            ),
+            (3, "600px", "renders inside the plugin host"),
+            (0, "auto", "has no leading number"),
+        ] {
+            let (result, _) = render_node_at(src, id, width);
+            let err = result.expect_err(message);
+            assert!(err.message.contains(message), "{id}: {}", err.message);
+        }
+    }
+
+    const PLUGIN_COLUMNS: &str = "<mjml><mj-head><mj-attributes><mj-column vertical-align=\"middle\" /></mj-attributes></mj-head><mj-body><mj-frame><mj-column><mj-text>a</mj-text></mj-column><mj-column width=\"200px\"><mj-text>b</mj-text></mj-column><mj-group><mj-column><mj-text>c</mj-text></mj-column></mj-group></mj-frame></mj-body></mjml>";
+
+    fn two() -> Option<NodeProps> {
+        Some(NodeProps {
+            non_raw_siblings: 2,
+        })
+    }
+
+    #[test]
+    fn render_node_lays_out_columns_with_props() {
+        let (html, _) = render_node_with(PLUGIN_COLUMNS, 0, "600px", two());
+        let html = html.expect("column");
+        assert!(
+            html.contains("class=\"mj-column-per-50 mj-outlook-group-fix\""),
+            "{html}"
+        );
+
+        let (html, _) = render_node_with(PLUGIN_COLUMNS, 2, "600px", two());
+        assert!(html.expect("wide").contains("mj-column-px-200"));
+
+        let (html, _) = render_node_with(PLUGIN_COLUMNS, 4, "600px", two());
+        assert!(html.expect("group").contains("mj-column-per-50"));
+    }
+
+    #[test]
+    fn render_node_needs_a_positive_count_for_columns_and_groups() {
+        for (id, props) in [
+            (0, None),
+            (
+                0,
+                Some(NodeProps {
+                    non_raw_siblings: 0,
+                }),
+            ),
+            (4, None),
+            (
+                4,
+                Some(NodeProps {
+                    non_raw_siblings: 0,
+                }),
+            ),
+        ] {
+            let (result, _) = render_node_with(PLUGIN_COLUMNS, id, "600px", props);
+            let err = result.expect_err("missing count");
+            assert!(
+                err.message.contains("needs a sibling count"),
+                "{}",
+                err.message
+            );
+        }
+    }
+
+    type SpotLog = std::sync::Arc<std::sync::Mutex<Vec<Option<ChildPos>>>>;
+
+    /// Records the child position it was given; renders its children as columns.
+    struct Spot(SpotLog);
+
+    impl CustomComponent for Spot {
+        fn tag(&self) -> &str {
+            "mj-spot"
+        }
+
+        fn cell_from_parent(&self) -> bool {
+            true
+        }
+
+        fn render(&self, cx: &mut ComponentCx<'_, '_>) -> Result<(), Diagnostic> {
+            self.0.lock().expect("spot").push(cx.child_pos());
+            if cx.has_element_children() {
+                let nodes = cx.child_nodes();
+                for node in nodes {
+                    let html = cx.render_node(
+                        node.id,
+                        "300px",
+                        Some(NodeProps {
+                            non_raw_siblings: 1,
+                        }),
+                    )?;
+                    cx.write(&html);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    /// Render `src` with `mj-spot` registered: the HTML and each position it saw.
+    fn spot_render(src: &str) -> (Result<String, Vec<Diagnostic>>, Vec<Option<ChildPos>>) {
+        let allocator = Allocator::new();
+        let document = mjmx_parser::parse(src, &allocator).document;
+        let log = SpotLog::default();
+        let reg = ComponentRegistry::new().with(Spot(log.clone()));
+        let rendered = crate::render_document_with_inline_css_and_components(
+            &document,
+            &RenderOptions::default(),
+            Some(&reg),
+            Some(&allocator),
+        )
+        .map(|(html, _, _)| html);
+        let seen = log.lock().expect("log").clone();
+        (rendered, seen)
+    }
+
+    #[test]
+    fn child_pos_reaches_the_plugin_child_only() {
+        let (html, seen) = spot_render(
+            "<mjml><mj-body><mj-section><mj-spot><mj-column><mj-spot /></mj-column></mj-spot><mj-column><mj-text>c</mj-text></mj-column></mj-section></mj-body></mjml>",
+        );
+        let html = html.expect("renders");
+        assert_eq!(
+            seen,
+            [
+                Some(ChildPos {
+                    index: 0,
+                    sibling: 2,
+                    non_raw_siblings: 2,
+                    layout: Layout::Section,
+                }),
+                None,
+            ],
+            "the leaf inside the plugin's column sees no position"
+        );
+        // The section's own column shares the row with the plugin.
+        assert!(html.contains("mj-column-per-50"), "{html}");
+    }
+
+    #[test]
+    fn raw_and_comments_do_not_change_the_count() {
+        let (html, _) = spot_render(
+            "<mjml><mj-body><mj-section><mj-spot /><mj-raw><p>r</p></mj-raw><!-- c --><mj-column><mj-text>c</mj-text></mj-column></mj-section></mj-body></mjml>",
+        );
+        let html = html.expect("renders");
+        assert!(html.contains("mj-column-per-50"), "{html}");
+    }
+
+    #[test]
+    fn group_and_wrapper_positions() {
+        let (_, seen) = spot_render(
+            "<mjml><mj-body><mj-section><mj-group><mj-spot /><mj-column><mj-text>c</mj-text></mj-column></mj-group></mj-section><mj-wrapper padding=\"10px\"><mj-spot /></mj-wrapper></mj-body></mjml>",
+        );
+        assert_eq!(
+            seen,
+            [
+                Some(ChildPos {
+                    index: 0,
+                    sibling: 2,
+                    non_raw_siblings: 2,
+                    layout: Layout::Group {
+                        width: 600,
+                        siblings: 1,
+                    },
+                }),
+                Some(ChildPos {
+                    index: 0,
+                    sibling: 1,
+                    non_raw_siblings: 1,
+                    layout: Layout::Wrapper { width: 600 },
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_gutter_around_a_plugin_is_refused() {
+        for src in [
+            "<mjml><mj-body><mj-section gutter=\"10px\"><mj-spot /></mj-section></mj-body></mjml>",
+            "<mjml><mj-body><mj-wrapper gutter=\"10px\"><mj-spot /></mj-wrapper></mj-body></mjml>",
+        ] {
+            let (result, _) = spot_render(src);
+            let err = result.expect_err(src);
+            assert!(
+                err[0].message.contains("gutter through a plugin"),
+                "{src}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn render_node_restores_state_after_a_render_error() {
+        let src = "<mjml><mj-body><mj-frame><mj-section><mj-column><mj-nope /></mj-column></mj-section></mj-frame></mj-body></mjml>";
+        let (result, _) = render_node_at(src, 0, "600px");
+        let err = result.expect_err("unknown grandchild");
+        assert!(err.message.contains("not a recognized"), "{}", err.message);
+    }
+
+    #[test]
+    fn render_children_sets_and_restores_the_parent() {
+        let allocator = Allocator::new();
+        let src = in_column("<mj-text>x</mj-text>");
+        let document = mjmx_parser::parse(&src, &allocator).document;
+        let reg = registry();
+        let mut ctx = context(&document, &reg);
+        let mut seen = Vec::new();
+        render_children(
+            find(&document, &[0, 0]),
+            ParentKind::Cell,
+            &mut ctx,
+            &mut String::new(),
+            |_, ctx, _| {
+                seen.push(ctx.parent);
+                Err(Diagnostic::error("stop"))
+            },
+        )
+        .expect_err("stop");
+        assert_eq!(seen, [ParentKind::Cell]);
+        assert_eq!(ctx.parent, ParentKind::Body);
+    }
+
+    /// Renders a fragment through itself, to reach the depth cap.
+    struct Loop;
+
+    impl CustomComponent for Loop {
+        fn tag(&self) -> &str {
+            "mj-loop"
+        }
+
+        fn render(&self, cx: &mut ComponentCx<'_, '_>) -> Result<(), Diagnostic> {
+            let html = cx.render_mjml("mj-loop", "<mj-loop />", "600px")?;
+            cx.write(&html);
+            Ok(())
+        }
+    }
+
+    const FRAME_DOC: &str =
+        "<mjml><mj-body><mj-frame><mj-text>x</mj-text></mj-frame></mj-body></mjml>";
+
+    struct Fragment {
+        result: Result<String, Diagnostic>,
+        span: mjmx_span::Span,
+        restored: bool,
+        media: Vec<(String, String)>,
+    }
+
+    /// `render_mjml` through the doc's first body child, from a cell parent at width
+    /// 321 with comments off; `arena` decides whether the context gets the allocator.
+    fn fragment(mjml: &str, width: &str, arena: bool, depth: u32) -> Fragment {
+        fragment_in(FRAME_DOC, mjml, width, arena, depth)
+    }
+
+    /// [`fragment`] through the first body child of `doc`.
+    fn fragment_in(doc: &str, mjml: &str, width: &str, arena: bool, depth: u32) -> Fragment {
+        let allocator = Allocator::new();
+        let document = mjmx_parser::parse(doc, &allocator).document;
+        let reg = ComponentRegistry::new().with(Badge).with(Frame).with(Loop);
+        let (semantic, _) = Semantic::build_with_fonts(&document, None);
+        let options = RenderOptions {
+            keep_comments: false,
+            ..RenderOptions::default()
+        };
+        let mut ctx = RenderContext::new(options, semantic);
+        ctx.set_components(&reg);
+        if arena {
+            ctx.set_allocator(&allocator);
+        }
+        ctx.parent = ParentKind::Cell;
+        ctx.container_width = 321;
+        ctx.fragment_depth = depth;
+        let element = find(&document, &[0]);
+        let mut buf = String::new();
+        let result = ComponentCx::new(element, &mut ctx, &mut buf).render_mjml("mj-x", mjml, width);
+        let restored = ctx.parent == ParentKind::Cell
+            && ctx.container_width == 321
+            && !ctx.options.keep_comments
+            && ctx.fragment_depth == depth
+            && buf.is_empty();
+        let media = ctx
+            .media_queries()
+            .iter()
+            .map(|m| (m.class.clone(), m.body.clone()))
+            .collect();
+        Fragment {
+            result,
+            span: element.span(),
+            restored,
+            media,
+        }
+    }
+
+    fn fragment_err(mjml: &str) -> (Diagnostic, mjmx_span::Span) {
+        let out = fragment(mjml, "600px", true, 0);
+        assert!(out.restored, "state restored after an error");
+        (out.result.expect_err(mjml), out.span)
+    }
+
+    #[test]
+    fn render_mjml_equals_the_bare_render() {
+        let out = fragment("<mj-text>x</mj-text>", "600px", true, 0);
+        assert!(out.restored);
+        let html = out.result.expect("fragment");
+        let (bare, _) = render_node_at(FRAME_DOC, 0, "600px");
+        assert_eq!(html, bare.expect("bare"));
+    }
+
+    #[test]
+    fn render_mjml_keeps_comments_and_drops_includes() {
+        let out = fragment(
+            "<!-- c --><mj-section><mj-include path=\"x.mjml\" /><mj-column><mj-text>t</mj-text></mj-column></mj-section>",
+            "600px",
+            true,
+            0,
+        );
+        assert!(out.restored);
+        let html = out.result.expect("fragment");
+        assert!(html.starts_with("<!-- c -->"), "{html}");
+        assert!(html.contains(">t</div>"), "{html}");
+    }
+
+    #[test]
+    fn render_mjml_relabels_onto_the_component() {
+        let (err, span) = fragment_err("<mj-nope />");
+        assert!(
+            err.message
+                .starts_with("in MJML returned by <mj-x>: <mj-nope> is not a recognized"),
+            "{}",
+            err.message
+        );
+        assert_eq!(err.labels.len(), 1);
+        assert_eq!(err.labels[0].span, span);
+        assert_eq!(err.labels[0].message, "plugin component");
+        assert!(err.help.is_some(), "help kept");
+    }
+
+    #[test]
+    fn render_mjml_refuses_bad_input() {
+        for (mjml, message) in [
+            (
+                "<mj-group></mj-group>",
+                "a group at the top of a fragment is not supported",
+            ),
+            ("<mj-text>", "in MJML returned by <mj-x>: "),
+        ] {
+            let (err, _) = fragment_err(mjml);
+            assert!(err.message.contains(message), "{mjml}: {}", err.message);
+            assert!(err.message.starts_with("in MJML returned by <mj-x>: "));
+        }
+    }
+
+    #[test]
+    fn render_mjml_needs_an_arena_and_a_width() {
+        let out = fragment("<mj-text>x</mj-text>", "600px", false, 0);
+        assert!(out.restored);
+        let err = out.result.expect_err("no arena");
+        assert!(
+            err.message.contains("umbrella render path"),
+            "{}",
+            err.message
+        );
+
+        let out = fragment("<mj-text>x</mj-text>", "wide", true, 0);
+        assert!(out.restored);
+        let err = out.result.expect_err("bad width");
+        assert!(err.message.contains("no leading number"), "{}", err.message);
+    }
+
+    #[test]
+    fn render_mjml_stops_at_the_depth_cap() {
+        let out = fragment("<mj-text>x</mj-text>", "600px", true, 32);
+        assert!(out.restored);
+        let err = out.result.expect_err("cap");
+        assert!(
+            err.message.contains("nested more than 32 levels"),
+            "{}",
+            err.message
+        );
+
+        let (err, span) = fragment_err("<mj-loop />");
+        let prefix = "in MJML returned by <mj-loop>: ";
+        assert!(
+            err.message
+                .starts_with(&format!("in MJML returned by <mj-x>: {prefix}{prefix}")),
+            "{}",
+            err.message
+        );
+        assert!(
+            err.message
+                .ends_with("renderMJML nested more than 32 levels"),
+            "{}",
+            err.message
+        );
+        assert_eq!(err.labels[0].span, span);
+    }
+
+    #[test]
+    fn absent_width_is_mjml_nan() {
+        let width = ColumnWidth::without_props(None);
+        assert_eq!(width, ColumnWidth::Absent);
+        assert_eq!(width.class(), "mj-column-px-NaN");
+        assert_eq!(width.unit(), "NaN%");
+        assert!(width.value().is_nan());
+        assert_eq!(
+            width.media_query_body(),
+            "width: NaNNaN% !important;\n        max-width: NaNNaN%;"
+        );
+        assert_eq!(
+            ColumnWidth::without_props(Some("50%")),
+            ColumnWidth::Pct(50.0)
+        );
+    }
+
+    #[test]
+    fn fragment_column_without_props_renders_nan() {
+        let out = fragment(
+            "<mj-column><mj-text>a</mj-text></mj-column>",
+            "600px",
+            true,
+            0,
+        );
+        assert!(out.restored);
+        let html = out.result.expect("fragment");
+        assert!(
+            html.contains("class=\"mj-column-px-NaN mj-outlook-group-fix\""),
+            "{html}"
+        );
+        assert!(html.contains("width:100%;"), "{html}");
+        assert!(html.contains(">a</div>"), "{html}");
+        assert_eq!(
+            out.media,
+            [(
+                "mj-column-px-NaN".to_string(),
+                "width: NaNNaN% !important;\n        max-width: NaNNaN%;".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn fragment_column_takes_its_cascaded_width() {
+        let out = fragment("<mj-column width=\"50%\"></mj-column>", "600px", true, 0);
+        assert!(out.result.expect("fragment").contains("mj-column-per-50"));
+
+        let doc = "<mjml><mj-head><mj-attributes><mj-column width=\"200px\" /></mj-attributes></mj-head><mj-body><mj-frame><mj-text>x</mj-text></mj-frame></mj-body></mjml>";
+        let out = fragment_in(doc, "<mj-column></mj-column>", "600px", true, 0);
+        assert!(out.result.expect("fragment").contains("mj-column-px-200"));
+    }
+
+    fn content_of(src: &str, path: &[usize]) -> String {
+        let allocator = Allocator::new();
+        let document = mjmx_parser::parse(src, &allocator).document;
+        let reg = registry();
+        let mut ctx = context(&document, &reg);
+        let mut buf = String::new();
+        ComponentCx::new(find(&document, path), &mut ctx, &mut buf).content()
+    }
+
+    #[test]
+    fn content_follows_mjml_parser() {
+        let ending = "<mjml><mj-body><mj-frame><mj-text>  a <b>b</b>  </mj-text></mj-frame></mj-body></mjml>";
+        assert_eq!(content_of(ending, &[0, 0]), "a <b>b</b>");
+        let runs =
+            "<mjml><mj-body><mj-frame>  one <mj-text>x</mj-text> two  </mj-frame></mj-body></mjml>";
+        assert_eq!(content_of(runs, &[0]), "onetwo");
+        assert_eq!(content_of(FRAME_DOC, &[0]), "");
+    }
+
+    /// What a head plugin run saw: each node as (tag, inline attributes, content), and
+    /// the globals.
+    type HeadSeen = Vec<(String, Vec<(String, String)>, String, u32, Vec<String>)>;
+
+    /// A lookup with head tags that records each head run, optionally failing.
+    #[derive(Debug, Default)]
+    struct HeadLookup {
+        seen: std::sync::Mutex<HeadSeen>,
+        fail_at: Option<usize>,
+    }
+
+    impl ComponentLookup for HeadLookup {
+        fn get(&self, _tag: &str) -> Option<&dyn CustomComponent> {
+            None
+        }
+
+        fn names(&self) -> Vec<&str> {
+            Vec::new()
+        }
+
+        fn head_tags(&self) -> Vec<&str> {
+            vec!["mj-hd", "mj-hd-two"]
+        }
+
+        fn run_head_plugins(
+            &self,
+            nodes: &[HostNode<'_>],
+            globals: &PluginGlobals<'_>,
+        ) -> Result<(), HeadPluginError> {
+            let mut seen = self.seen.lock().expect("seen");
+            for node in nodes {
+                let attrs = node
+                    .attrs
+                    .attributes
+                    .iter()
+                    .map(|(n, v)| ((*n).to_string(), v.to_string()))
+                    .collect();
+                assert!(node.attrs.global.is_empty() && node.attrs.raw.is_empty());
+                assert_eq!(node.id, -1);
+                seen.push((
+                    node.tag.to_string(),
+                    attrs,
+                    node.content.clone(),
+                    globals.breakpoint,
+                    globals
+                        .classes
+                        .iter()
+                        .map(|(name, _)| name.clone())
+                        .collect(),
+                ));
+            }
+            match self.fail_at {
+                Some(index) => Err(HeadPluginError {
+                    index: Some(index),
+                    diagnostic: Diagnostic::error("head failed"),
+                }),
+                None => Ok(()),
+            }
+        }
+    }
+
+    fn head_run(src: &str, lookup: &HeadLookup) -> Result<String, Vec<Diagnostic>> {
+        let allocator = Allocator::new();
+        let document = mjmx_parser::parse(src, &allocator).document;
+        crate::render_document_with_inline_css_and_components(
+            &document,
+            &RenderOptions::default(),
+            Some(lookup),
+            Some(&allocator),
+        )
+        .map(|(html, _, _)| html)
+    }
+
+    const HEAD_DOC: &str = "<mjml><mj-head><mj-breakpoint width=\"500px\" /><mj-attributes><mj-hd color=\"red\" /><mj-class name=\"k\" size=\"1\" /></mj-attributes><mj-hd mj-class=\"k\" label=\"one\" /><mj-title>t</mj-title><mj-hd-two>  body  </mj-hd-two></mj-head><mj-body></mj-body></mjml>";
+
+    #[test]
+    fn head_plugins_run_in_order_with_inline_attributes() {
+        let lookup = HeadLookup::default();
+        head_run(HEAD_DOC, &lookup).expect("renders");
+        let seen = lookup.seen.lock().expect("seen").clone();
+        let attrs = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
+            pairs
+                .iter()
+                .map(|(n, v)| ((*n).to_string(), (*v).to_string()))
+                .collect()
+        };
+        assert_eq!(
+            seen,
+            [
+                (
+                    "mj-hd".to_string(),
+                    attrs(&[("mj-class", "k"), ("label", "one")]),
+                    String::new(),
+                    500,
+                    vec!["k".to_string()],
+                ),
+                (
+                    "mj-hd-two".to_string(),
+                    attrs(&[]),
+                    "body".to_string(),
+                    500,
+                    vec!["k".to_string()],
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn head_plugins_are_skipped_without_any() {
+        let lookup = HeadLookup::default();
+        head_run(
+            "<mjml><mj-head><mj-title>t</mj-title></mj-head><mj-body></mj-body></mjml>",
+            &lookup,
+        )
+        .expect("renders");
+        assert!(lookup.seen.lock().expect("seen").is_empty());
+    }
+
+    #[test]
+    fn a_head_failure_is_labelled_on_its_element() {
+        let lookup = HeadLookup {
+            fail_at: Some(1),
+            ..HeadLookup::default()
+        };
+        let err = head_run(HEAD_DOC, &lookup).expect_err("fails");
+        let start = err[0].labels[0].span.start as usize;
+        assert!(HEAD_DOC[start..].starts_with("<mj-hd-two"), "{err:?}");
+    }
+
+    #[test]
+    fn add_media_query_uses_the_column_rule_format() {
+        let allocator = Allocator::new();
+        let document = mjmx_parser::parse(FRAME_DOC, &allocator).document;
+        let reg = registry();
+        let mut ctx = context(&document, &reg);
+        let mut buf = String::new();
+        let mut cx = ComponentCx::new(find(&document, &[0]), &mut ctx, &mut buf);
+        cx.add_media_query("mj-x-50", "50", "%");
+        cx.add_media_query("mj-x-nan", "NaN", "NaN%");
+        let media: Vec<(String, String)> = ctx
+            .media_queries()
+            .iter()
+            .map(|m| (m.class.clone(), m.body.clone()))
+            .collect();
+        assert_eq!(
+            media,
+            [
+                (
+                    "mj-x-50".to_string(),
+                    ColumnWidth::Pct(50.0).media_query_body()
+                ),
+                (
+                    "mj-x-nan".to_string(),
+                    ColumnWidth::Absent.media_query_body()
+                ),
+            ]
+        );
     }
 }

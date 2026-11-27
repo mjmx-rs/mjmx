@@ -1,0 +1,14 @@
+<mjml>
+  <mj-head>
+    <mj-attributes>
+      <mj-class name="mjbc__title" color="#ff0000" font-size="20px" />
+    </mj-attributes>
+  </mj-head>
+  <mj-body>
+    <mj-section><mj-column>
+      <mj-bar-chart>
+        {"title":"Sales","datasets":["Q1","Q2","Q3"],"series":[{"label":"North","color":"#336699","data":[3,5,4]},{"label":"South","color":"#99cc33","data":[2,6,1]}]}
+      </mj-bar-chart>
+    </mj-column></mj-section>
+  </mj-body>
+</mjml>

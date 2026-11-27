@@ -36,9 +36,11 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mjmx::{RenderOptions, Severity};
+use mjmx_plugin_host::{HostSlot, Restart};
 use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecursiveMode, Watcher};
 use tokio::sync::broadcast;
@@ -46,17 +48,51 @@ use tokio::sync::broadcast;
 /// How long the file must stay quiet before a burst of events is treated as done.
 const DEBOUNCE: Duration = Duration::from_millis(150);
 
+/// What a file event means for the session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Change {
+    None,
+    Input,
+    Config,
+}
+
+impl Change {
+    /// The stronger of two changes: a config change also rebuilds the input.
+    fn max_with(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Config, _) | (_, Self::Config) => Self::Config,
+            (Self::Input, _) | (_, Self::Input) => Self::Input,
+            _ => Self::None,
+        }
+    }
+}
+
 /// Spawn the watcher on a dedicated OS thread.
 ///
 /// The thread owns the `notify` watcher for its whole lifetime and publishes reload
 /// notifications on `reload_tx`. It exits (logging any setup error) if the watcher
-/// cannot be created; a failed watch never brings the server down.
-pub fn spawn(path: PathBuf, options: RenderOptions, reload_tx: broadcast::Sender<()>) {
+/// cannot be created; a failed watch never brings the server down. `host` is the
+/// session's plugin host, restarted here when the config changes or the host died.
+pub fn spawn(
+    path: PathBuf,
+    options: RenderOptions,
+    reload_tx: broadcast::Sender<()>,
+    host: Arc<Mutex<HostSlot>>,
+) {
     std::thread::spawn(move || {
-        if let Err(err) = watch_loop(&path, &options, &reload_tx) {
+        if let Err(err) = watch_loop(&path, &options, &reload_tx, &host) {
             eprintln!("mjmx dev: watcher error: {err}");
         }
     });
+}
+
+/// Watch `path`'s directory, ignoring a path with none.
+fn arm_dir(watcher: &mut impl Watcher, path: &Path) {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = watcher.watch(parent, RecursiveMode::NonRecursive);
+        }
+    }
 }
 
 /// The blocking watch loop; returns on watcher setup failure or channel disconnect.
@@ -64,6 +100,7 @@ fn watch_loop(
     path: &Path,
     options: &RenderOptions,
     reload_tx: &broadcast::Sender<()>,
+    host: &Mutex<HostSlot>,
 ) -> notify::Result<()> {
     let (tx, rx) = std::sync::mpsc::channel();
     let mut watcher = notify::recommended_watcher(move |res| {
@@ -75,22 +112,24 @@ fn watch_loop(
     // Also watch the parent directory: sibling `<mj-include>` partials live there,
     // and atomic saves land as a rename into the directory rather than a write to
     // the file we are watching.
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            let _ = watcher.watch(parent, RecursiveMode::NonRecursive);
-        }
+    arm_dir(&mut watcher, path);
+    let config = lock_config(host);
+    if let Some(config) = &config {
+        arm_dir(&mut watcher, config);
     }
 
     // What the browser already shows at startup is the baseline: the first reload
     // only happens once a build produces something different.
-    let mut guard = ContentGuard::primed(path, options);
+    let mut guard = ContentGuard {
+        last: Some(build(path, options, host, Restart::IfNeeded).fingerprint),
+    };
 
     while let Ok(first) = rx.recv() {
-        let mut candidate = is_change_event(&first, path);
+        let mut change = classify(&first, path, config.as_deref());
         while let Ok(event) = rx.recv_timeout(DEBOUNCE) {
-            candidate |= is_change_event(&event, path);
+            change = change.max_with(classify(&event, path, config.as_deref()));
         }
-        if !candidate {
+        if change == Change::None {
             continue;
         }
 
@@ -100,7 +139,12 @@ fn watch_loop(
 
         // The decisive check: rebuild, and stay silent unless the result actually
         // differs, so read-triggered or bookkeeping events cannot sustain a loop.
-        let build = build(path, options);
+        let restart = if change == Change::Config {
+            Restart::Now
+        } else {
+            Restart::IfNeeded
+        };
+        let build = build(path, options, host, restart);
         if !guard.accept(Some(build.fingerprint)) {
             continue;
         }
@@ -131,13 +175,6 @@ struct ContentGuard {
 }
 
 impl ContentGuard {
-    /// Seed the guard with the current build, without counting it as a change.
-    fn primed(path: &Path, options: &RenderOptions) -> Self {
-        Self {
-            last: Some(build(path, options).fingerprint),
-        }
-    }
-
     /// The comparison core, split out so it can be tested without touching the disk.
     fn accept(&mut self, fingerprint: Option<u64>) -> bool {
         if fingerprint == self.last {
@@ -162,9 +199,9 @@ struct Build {
 /// including an `<mj-include>` partial that leaves the entry file untouched. Failed
 /// builds are fingerprinted over their diagnostics (with a different domain tag), so
 /// ok→error and error→different-error both reload, while the same error twice does
-/// not.
-fn build(path: &Path, options: &RenderOptions) -> Build {
-    match mjmx::render_file(path, options) {
+/// not. A host start failure is one error diagnostic, so it reloads the same way.
+fn build(path: &Path, options: &RenderOptions, host: &Mutex<HostSlot>, restart: Restart) -> Build {
+    match crate::page::render_in_slot(path, options, host, restart) {
         Ok(html) => Build {
             fingerprint: fingerprint(b"ok", html.as_bytes()),
             status: "rebuilt ok".to_string(),
@@ -193,6 +230,46 @@ fn fingerprint(domain: &[u8], bytes: &[u8]) -> u64 {
     domain.hash(&mut hasher);
     bytes.hash(&mut hasher);
     hasher.finish()
+}
+
+/// The slot's config path, read once: it never changes for a session.
+fn lock_config(host: &Mutex<HostSlot>) -> Option<PathBuf> {
+    let slot = host
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    slot.config_path().map(Path::to_path_buf)
+}
+
+/// Whether `path` names `canonical`. The file may be gone (a rename), so its directory
+/// is canonicalized and its name compared, which also matches macOS's `/private` paths.
+fn same_file(path: &Path, canonical: &Path) -> bool {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return false;
+    };
+    dir.canonicalize()
+        .is_ok_and(|dir| dir.join(name) == canonical)
+}
+
+/// What an event means: the plugin config changed (compared by canonical path, before
+/// the dotfile filter that would drop `.mjmlconfig`), the file or a partial changed,
+/// or nothing to act on.
+fn classify(event: &notify::Result<Event>, target: &Path, config: Option<&Path>) -> Change {
+    let Ok(inner) = event else {
+        return Change::None;
+    };
+    if !is_content_kind(inner.kind) {
+        return Change::None;
+    }
+    if let Some(config) = config {
+        if inner.paths.iter().any(|path| same_file(path, config)) {
+            return Change::Config;
+        }
+    }
+    if is_change_event(event, target) {
+        Change::Input
+    } else {
+        Change::None
+    }
 }
 
 /// Whether an event is a candidate change: right kind *and* a path we care about.
@@ -288,6 +365,10 @@ mod tests {
         assert!(!is_content_kind(EventKind::Modify(ModifyKind::Any)));
     }
 
+    fn no_host() -> Mutex<HostSlot> {
+        Mutex::new(HostSlot::new(None))
+    }
+
     fn fixture() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/slice.mjml")
     }
@@ -317,9 +398,12 @@ mod tests {
     fn repeated_builds_of_an_untouched_file_never_report_a_change() {
         let path = fixture();
         let options = RenderOptions::default();
-        let mut guard = ContentGuard::primed(&path, &options);
+        let host = no_host();
+        let mut guard = ContentGuard {
+            last: Some(build(&path, &options, &host, Restart::IfNeeded).fingerprint),
+        };
         for _ in 0..5 {
-            let build = build(&path, &options);
+            let build = build(&path, &options, &host, Restart::IfNeeded);
             assert!(!guard.accept(Some(build.fingerprint)));
         }
     }
@@ -327,11 +411,12 @@ mod tests {
     #[test]
     fn build_reports_status_and_distinguishes_success_from_failure() {
         let options = RenderOptions::default();
-        let ok = build(&fixture(), &options);
+        let host = no_host();
+        let ok = build(&fixture(), &options, &host, Restart::IfNeeded);
         assert_eq!(ok.status, "rebuilt ok");
 
         let missing = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/nope.mjml");
-        let failed = build(&missing, &options);
+        let failed = build(&missing, &options, &host, Restart::IfNeeded);
         assert!(failed.status.starts_with("rebuild failed"));
         assert_ne!(ok.fingerprint, failed.fingerprint);
     }
@@ -370,5 +455,45 @@ mod tests {
         let wrong_kind =
             Ok(Event::new(EventKind::Access(AccessKind::Read)).add_path(target.to_path_buf()));
         assert!(!is_change_event(&wrong_kind, target));
+    }
+    #[test]
+    fn config_events_outrank_input_events() {
+        let dir = std::env::temp_dir().join(format!("mjmx-dev-classify-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let config = dir.join(".mjmlconfig");
+        std::fs::write(&config, "{}").expect("config");
+        let config = config.canonicalize().expect("canonical");
+        let target = dir.join("mail.mjml");
+        let data = EventKind::Modify(ModifyKind::Data(DataChange::Content));
+
+        let on_config = Ok(Event::new(data).add_path(dir.join(".mjmlconfig")));
+        let on_input = Ok(Event::new(data).add_path(target.clone()));
+        let read = Ok(Event::new(EventKind::Access(AccessKind::Read)).add_path(config.clone()));
+        assert_eq!(classify(&on_config, &target, Some(&config)), Change::Config);
+        assert_eq!(
+            classify(&on_config, &target, None),
+            Change::None,
+            "a dotfile without plugins"
+        );
+        assert_eq!(classify(&on_input, &target, Some(&config)), Change::Input);
+        assert_eq!(classify(&read, &target, Some(&config)), Change::None);
+        assert_eq!(Change::Input.max_with(Change::Config), Change::Config);
+        assert_eq!(Change::None.max_with(Change::Input), Change::Input);
+
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn a_failed_host_start_fails_the_build() {
+        let missing = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/plugins/_host/none/.mjmlconfig");
+        let host = Mutex::new(HostSlot::new(Some(mjmx_plugin_host::HostConfig::new(
+            missing,
+        ))));
+        let options = RenderOptions::default();
+        let failed = build(&fixture(), &options, &host, Restart::IfNeeded);
+        assert_eq!(failed.status, "rebuild failed (1 error(s))");
+        let ok = build(&fixture(), &options, &no_host(), Restart::IfNeeded);
+        assert_ne!(ok.fingerprint, failed.fingerprint);
     }
 }

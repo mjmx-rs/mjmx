@@ -44,6 +44,7 @@ pub mod analysis;
 pub mod context;
 pub mod docs;
 pub mod line_index;
+pub mod plugins;
 pub mod server;
 
 pub use server::Backend;

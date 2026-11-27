@@ -21,9 +21,10 @@ name = "mjmx"
 path = "src/main.rs"
 
 [dependencies]
-mjmx.workspace = true
+mjmx = { workspace = true, features = ["plugins"] }
 mjmx-dev-server.workspace = true
 mjmx-language-server.workspace = true
+mjmx-plugin-host.workspace = true
 clap.workspace = true
 notify.workspace = true
 serde.workspace = true
@@ -31,6 +32,7 @@ serde_json.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true
+mjmx-html-compare.workspace = true
 
 [lints]
 workspace = true

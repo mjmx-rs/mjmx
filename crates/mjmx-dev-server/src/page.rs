@@ -7,9 +7,11 @@
 //! no external assets — so the preview works fully offline.
 
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard};
 
-use mjmx::RenderOptions;
+use mjmx::{ComponentLookup, RenderOptions};
 use mjmx_diagnostics::{Diagnostic, Severity};
+use mjmx_plugin_host::{HostSlot, Restart};
 
 /// The preview shell served at `GET /`.
 ///
@@ -68,16 +70,56 @@ pub const SHELL: &str = r#"<!doctype html>
 </html>
 "#;
 
-/// Render the current preview HTML for `path`.
+/// Render `path` with `host`'s plugins; a host start failure is one error diagnostic.
+fn render(
+    path: &Path,
+    options: &RenderOptions,
+    host: Result<Option<&dyn ComponentLookup>, String>,
+) -> Result<String, Vec<Diagnostic>> {
+    match host {
+        Err(message) => Err(vec![Diagnostic::error(message)]),
+        Ok(None) => mjmx::render_file(path, options),
+        Ok(Some(registry)) => mjmx::render_file_with_components(path, options, registry),
+    }
+}
+
+/// Lock the slot. A panic mid render poisons the lock and leaves the host in an
+/// unknown state, so recovery also forgets the host; the next render starts a new one.
+fn lock_slot(slot: &Mutex<HostSlot>) -> MutexGuard<'_, HostSlot> {
+    slot.lock().unwrap_or_else(|poisoned| {
+        let mut guard = poisoned.into_inner();
+        guard.reset();
+        slot.clear_poison();
+        guard
+    })
+}
+
+/// Render `path` with the slot's host, started as `restart` says.
+pub(crate) fn render_in_slot(
+    path: &Path,
+    options: &RenderOptions,
+    slot: &Mutex<HostSlot>,
+    restart: Restart,
+) -> Result<String, Vec<Diagnostic>> {
+    let mut guard = lock_slot(slot);
+    let host = guard
+        .prepare(restart)
+        .map(|host| host.map(|host| host as &dyn ComponentLookup));
+    render(path, options, host)
+}
+
+/// Render the current preview HTML for `path`, with `host`'s plugins when given.
 ///
 /// On success this is the rendered email document (served verbatim into the
-/// iframe). On any parse / include / render failure it is [`error_page`] instead, so
-/// the browser always shows something actionable rather than a blank frame.
-pub fn render_preview(path: &Path, options: &RenderOptions) -> String {
-    match mjmx::render_file(path, options) {
-        Ok(html) => html,
-        Err(diagnostics) => error_page(&diagnostics),
-    }
+/// iframe). On any parse / include / render failure, or a host that failed to start
+/// (`Err`, its message), it is [`error_page`] instead, so the browser always shows
+/// something actionable rather than a blank frame.
+pub fn render_preview(
+    path: &Path,
+    options: &RenderOptions,
+    host: Result<Option<&dyn ComponentLookup>, String>,
+) -> String {
+    render(path, options, host).unwrap_or_else(|diagnostics| error_page(&diagnostics))
 }
 
 /// Render a `Vec<Diagnostic>` into a standalone HTML error page.
@@ -219,15 +261,59 @@ mod tests {
 
     #[test]
     fn render_preview_renders_a_valid_fixture() {
-        let html = render_preview(&fixture("slice.mjml"), &RenderOptions::default());
+        let html = render_preview(&fixture("slice.mjml"), &RenderOptions::default(), Ok(None));
         assert!(html.contains("Hello world"));
         assert!(html.starts_with("<!doctype html>"));
     }
 
     #[test]
     fn render_preview_of_missing_file_is_an_error_page() {
-        let html = render_preview(&fixture("does-not-exist.mjml"), &RenderOptions::default());
+        let html = render_preview(
+            &fixture("does-not-exist.mjml"),
+            &RenderOptions::default(),
+            Ok(None),
+        );
         assert!(html.contains("mjmx build failed"));
         assert!(html.contains("could not read"));
+    }
+
+    #[test]
+    fn a_failed_host_start_is_an_error_page() {
+        let failure = Err("plugin host: config not found".to_string());
+        let html = render_preview(&fixture("slice.mjml"), &RenderOptions::default(), failure);
+        assert!(html.contains("mjmx build failed"));
+        assert!(html.contains("plugin host: config not found"));
+    }
+
+    #[test]
+    fn a_slot_without_config_renders_builtins() {
+        let slot = Mutex::new(HostSlot::new(None));
+        let html = render_in_slot(
+            &fixture("slice.mjml"),
+            &RenderOptions::default(),
+            &slot,
+            Restart::Never,
+        )
+        .expect("renders");
+        assert!(html.contains("Hello world"));
+    }
+
+    #[test]
+    fn a_poisoned_slot_recovers() {
+        let slot = Mutex::new(HostSlot::new(None));
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = slot.lock().expect("lock");
+            panic!("a render panicked");
+        });
+        assert!(slot.is_poisoned());
+        let html = render_in_slot(
+            &fixture("slice.mjml"),
+            &RenderOptions::default(),
+            &slot,
+            Restart::Never,
+        )
+        .expect("renders");
+        assert!(html.contains("Hello world"));
+        assert!(!slot.is_poisoned());
     }
 }

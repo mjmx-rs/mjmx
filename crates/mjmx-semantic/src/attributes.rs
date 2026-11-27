@@ -56,6 +56,11 @@ impl<'a> AttributesRegistry<'a> {
         }
     }
 
+    /// Every `<mj-class>` row, as class name to its attributes (`name` excluded).
+    pub fn classes(&self) -> impl Iterator<Item = (&'a str, &AttrMap<'a>)> {
+        self.classes.iter().map(|(name, map)| (*name, map))
+    }
+
     /// The global `<mj-all>` value for `name`, if any.
     #[must_use]
     pub fn all(&self, name: &str) -> Option<&'a str> {

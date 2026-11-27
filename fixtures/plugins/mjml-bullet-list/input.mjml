@@ -1,0 +1,10 @@
+<mjml><mj-body>
+  <mj-section><mj-column>
+    <mj-text>Shopping list</mj-text>
+    <mj-list>
+      <mj-li>Bread</mj-li>
+      <mj-li color="blue">Milk</mj-li>
+      <mj-li css-class="last">Eggs</mj-li>
+    </mj-list>
+  </mj-column></mj-section>
+</mj-body></mjml>

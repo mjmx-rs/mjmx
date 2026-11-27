@@ -1,0 +1,10 @@
+<mjml><mj-body>
+  <marketo-container>
+    <marketo-module id="m1" mktoName="Hero">
+      <mj-section><mj-column><mj-text>Hello</mj-text><mj-button href="https://x.test">Go</mj-button></mj-column></mj-section>
+    </marketo-module>
+    <marketo-module id="m2" mktoName="Two cols">
+      <mj-section><mj-column><mj-text>A</mj-text></mj-column><mj-column><mj-image src="https://x.test/i.png" /></mj-column></mj-section>
+    </marketo-module>
+  </marketo-container>
+</mj-body></mjml>

@@ -1,0 +1,10 @@
+<mjml>
+  <mj-head>
+    <mj-attributes>
+      <mj-class name="signoff" background-color="#f4f4f4" />
+    </mj-attributes>
+  </mj-head>
+  <mj-body>
+    <mj-signoff closing="Thanks," name="Ann Example" title="Editor" image-src="https://x.test/ann.png" image-alt="Ann" image-width="120px">Write back any time.</mj-signoff>
+  </mj-body>
+</mjml>

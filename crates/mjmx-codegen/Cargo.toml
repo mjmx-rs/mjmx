@@ -21,10 +21,15 @@ mjmx-minifier.workspace = true
 # Only for the `InlineOptions` type carried on `RenderOptions` (mjml's `juiceOptions`
 # and `juicePreserveTags`). Codegen never inlines; the umbrella crate does, after codegen.
 mjmx-css-inline.workspace = true
-
-[dev-dependencies]
+# For renderMJML fragments from plugins: parsed into the document's arena mid render.
 mjmx-allocator.workspace = true
 mjmx-parser.workspace = true
+
+[features]
+# The mjml plugin host's head plugin pass and `mj-class` map. Off by default so the
+# wasm build, which cannot run a host, does not carry them; `mjmx-plugin-host`
+# turns it on.
+plugins = []
 
 [lints]
 workspace = true

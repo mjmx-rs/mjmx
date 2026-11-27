@@ -80,13 +80,37 @@ pub fn lint_with_components<'a>(
     document: &Document<'a>,
     registered: &BTreeSet<&str>,
 ) -> Vec<Diagnostic> {
+    lint_with_plugins(document, registered, &BTreeSet::new())
+}
+
+/// [`lint_with_components`], also treating each tag in `head` as a registered head
+/// plugin (an mjml `HeadComponent`): valid only as a direct child of `<mj-head>`.
+#[must_use]
+pub fn lint_with_plugins<'a>(
+    document: &Document<'a>,
+    body: &BTreeSet<&str>,
+    head: &BTreeSet<&str>,
+) -> Vec<Diagnostic> {
+    let known = Known { body, head };
     let mut out = Vec::new();
     for node in &document.children {
         if let Some(el) = node.as_element() {
-            walk(el, None, Region::Root, registered, &mut out);
+            walk(el, None, Region::Root, &known, &mut out);
         }
     }
     out
+}
+
+/// The registered tag names: body components and head plugins.
+struct Known<'s, 'n> {
+    body: &'s BTreeSet<&'n str>,
+    head: &'s BTreeSet<&'n str>,
+}
+
+impl Known<'_, '_> {
+    fn contains(&self, tag: &str) -> bool {
+        self.body.contains(tag) || self.head.contains(tag)
+    }
 }
 
 /// Depth-first walk: check `el` against its `parent`/`region`, then recurse.
@@ -94,7 +118,7 @@ fn walk<'a>(
     el: &'a Element<'a>,
     parent: Option<MjmlTag>,
     region: Region,
-    registered: &BTreeSet<&str>,
+    registered: &Known<'_, '_>,
     out: &mut Vec<Diagnostic>,
 ) {
     check_element(el, parent, region, registered, out);
@@ -132,7 +156,7 @@ fn check_element<'a>(
     el: &'a Element<'a>,
     parent: Option<MjmlTag>,
     region: Region,
-    registered: &BTreeSet<&str>,
+    registered: &Known<'_, '_>,
     out: &mut Vec<Diagnostic>,
 ) {
     // Structural checks are mutually exclusive: unknown tags are opaque, child-only
@@ -141,7 +165,9 @@ fn check_element<'a>(
     if el.tag == MjmlTag::Unknown {
         // A host-registered custom component is known; only an unregistered tag is the
         // usual unknown-component error.
-        if registered.contains(el.raw_tag.as_str()) {
+        if registered.head.contains(el.raw_tag.as_str()) {
+            check_head_plugin_placement(el, parent, out);
+        } else if registered.body.contains(el.raw_tag.as_str()) {
             check_custom_placement(el, region, out);
         } else {
             check_unknown(el, out);
@@ -154,6 +180,24 @@ fn check_element<'a>(
 
     // Rule 5 is independent of the structural verdict.
     check_required_attributes(el, out);
+}
+
+/// A head plugin runs only as a direct child of `<mj-head>`, the only place codegen
+/// collects it; anywhere else it would silently do nothing.
+fn check_head_plugin_placement<'a>(
+    el: &'a Element<'a>,
+    parent: Option<MjmlTag>,
+    out: &mut Vec<Diagnostic>,
+) {
+    if parent != Some(MjmlTag::MjHead) {
+        out.push(
+            Diagnostic::error(format!(
+                "head plugin '<{}>' is only valid directly inside <mj-head>",
+                el.raw_tag.as_str()
+            ))
+            .with_label(el.span, "head plugin outside <mj-head>"),
+        );
+    }
 }
 
 /// A registered Tier 1 custom component is a body leaf element: codegen only dispatches
@@ -300,6 +344,42 @@ mod tests {
             .iter()
             .filter(|d| d.severity == Severity::Error)
             .count()
+    }
+
+    /// Lint `src` with `mj-hd` registered as a head plugin.
+    fn lint_head(src: &str) -> Vec<Diagnostic> {
+        let alloc = Allocator::new();
+        let ret = mjmx_parser::parse(src, &alloc);
+        lint_with_plugins(&ret.document, &BTreeSet::new(), &BTreeSet::from(["mj-hd"]))
+    }
+
+    #[test]
+    fn head_plugin_directly_in_the_head_is_clean() {
+        let diags = lint_head(
+            "<mjml><mj-head><mj-hd label=\"x\" /><mj-attributes><mj-hd color=\"red\" /></mj-attributes></mj-head><mj-body></mj-body></mjml>",
+        );
+        assert_eq!(errors(&diags), 0, "{diags:?}");
+    }
+
+    #[test]
+    fn head_plugin_elsewhere_is_an_error() {
+        for src in [
+            "<mjml><mj-head></mj-head><mj-body><mj-hd /></mj-body></mjml>",
+            "<mjml><mj-head><mj-attributes><mj-all /></mj-attributes><mj-title><mj-hd /></mj-title></mj-head><mj-body></mj-body></mjml>",
+        ] {
+            let diags = lint_head(src);
+            assert!(
+                diags
+                    .iter()
+                    .any(|d| d.message.contains("only valid directly inside <mj-head>")),
+                "{src}: {diags:?}"
+            );
+        }
+        let unknown = lint_src("<mjml><mj-head><mj-hd /></mj-head><mj-body></mj-body></mjml>");
+        assert!(
+            unknown.iter().any(|d| d.message.contains("unknown")),
+            "{unknown:?}"
+        );
     }
 
     #[test]

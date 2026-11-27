@@ -13,9 +13,11 @@
 
 use std::path::PathBuf;
 
+use mjmx_allocator::Allocator;
+use mjmx_ast::Element;
 use mjmx_css_inline::InlineOptions;
 use mjmx_minifier::MinifyOptions;
-use mjmx_semantic::{FontFace, Semantic};
+use mjmx_semantic::{ClassMap, FontFace, Semantic};
 use mjmx_sourcemap::SourceMapBuilder;
 
 use crate::custom::ComponentLookup;
@@ -276,15 +278,22 @@ pub struct MediaQuery {
 ///
 /// mjmx folds that `<td>` into the leaf; mjml's `component.render()` leaves it to the
 /// parent. `Skip` renders a leaf the mjml way, for markup handed to a plugin host.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "first caller: plugin host milestone 3")
-)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub(crate) enum CellMode {
     #[default]
     Own,
     Skip,
+}
+
+/// What kind of parent the children now rendering sit in, which decides the cell a
+/// plugin tag gets: mjml's column and hero wrap each child in a cell, `mj-body` and a
+/// plugin write no wrapper, and the layout containers only take columns and groups.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum ParentKind {
+    #[default]
+    Body,
+    Cell,
+    Layout,
 }
 
 /// Mutable render state accumulated during the body pass and consumed by the head.
@@ -349,6 +358,22 @@ pub struct RenderContext<'a> {
     /// Cell mode for the next leaf; one shot, reset by
     /// [`take_cell_mode`](Self::take_cell_mode).
     pub(crate) cell_mode: CellMode,
+    /// The parent of the children now rendering; set by
+    /// [`render_children`](crate::render::render_children).
+    pub(crate) parent: ParentKind,
+    /// Where the next plugin child of a layout parent sits; taken by
+    /// `ComponentCx::new`, so it reaches that one component only.
+    pub(crate) child_pos: Option<crate::custom::ChildPos>,
+    /// mjml's `globalData.classes` for plugins; filled only when a registry is set.
+    pub(crate) class_map: ClassMap,
+    /// Elements handed to a plugin host as child nodes, indexed by node id, so the host
+    /// can ask for one back by id.
+    pub(crate) host_nodes: Vec<&'a Element<'a>>,
+    /// The arena the document was parsed into, where a plugin's `renderMJML` fragment
+    /// is parsed so its elements live as long as the document's.
+    pub(crate) allocator: Option<&'a Allocator>,
+    /// How many `renderMJML` fragments are rendering inside each other.
+    pub(crate) fragment_depth: u32,
     /// Source-mapping collector. `None` — the default — means no mapping is recorded and
     /// the instrumentation in [`crate::render`] short-circuits to a plain call, so the
     /// ordinary render path pays nothing but one `Option` check per element. Enabling it
@@ -382,6 +407,12 @@ impl<'a> RenderContext<'a> {
             hamburger_seq: 0,
             carousel_seq: 0,
             cell_mode: CellMode::Own,
+            parent: ParentKind::Body,
+            child_pos: None,
+            class_map: ClassMap::new(),
+            host_nodes: Vec::new(),
+            allocator: None,
+            fragment_depth: 0,
             sourcemap: None,
         }
     }
@@ -397,6 +428,12 @@ impl<'a> RenderContext<'a> {
     /// parser left as [`MjmlTag::Unknown`](mjmx_syntax::MjmlTag::Unknown).
     pub fn set_components(&mut self, registry: &'a dyn ComponentLookup) {
         self.registry = Some(registry);
+    }
+
+    /// Attach the arena the document was parsed into, so plugin `renderMJML`
+    /// fragments can be parsed mid render.
+    pub fn set_allocator(&mut self, allocator: &'a Allocator) {
+        self.allocator = Some(allocator);
     }
 
     /// The attached custom-component registry, if any.

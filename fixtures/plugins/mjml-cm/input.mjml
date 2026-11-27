@@ -1,0 +1,10 @@
+<mjml><mj-body>
+  <cm-repeater>
+    <cm-layout label="Story">
+      <mj-section><mj-column>
+        <cm-image label="Photo" src="https://x.test/p.png" alt="Photo" />
+        <mj-text>Caption</mj-text>
+      </mj-column></mj-section>
+    </cm-layout>
+  </cm-repeater>
+</mj-body></mjml>

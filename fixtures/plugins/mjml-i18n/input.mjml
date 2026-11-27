@@ -1,0 +1,18 @@
+<mjml>
+  <i18n type="json">
+    {
+      "en": { "hello": "Hello {name}!", "cta": "Shop now", "vip": "Thanks for being a member", "regular": "Join us" },
+      "cs": { "hello": "Ahoj {name}!", "cta": "Nakupovat", "vip": "Díky, že jste člen", "regular": "Přidejte se" }
+    }
+  </i18n>
+  <mj-body>
+    <mj-section>
+      <mj-column>
+        <mj-text>{{ i18n('hello', { name: get('firstName') }) }}</mj-text>
+        <mj-button href="{{ get('url') }}">{{ i18n('cta') }}</mj-button>
+        {{ if vip }}<mj-text>{{ i18n('vip') }}</mj-text>{{ else }}<mj-text>{{ i18n('regular') }}</mj-text>{{ endif }}
+        {{ for item in items }}<mj-text>{{ get('item.name') }}</mj-text>{{ endfor }}
+      </mj-column>
+    </mj-section>
+  </mj-body>
+</mjml>

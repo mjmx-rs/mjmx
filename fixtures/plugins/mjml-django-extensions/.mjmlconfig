@@ -1,0 +1,10 @@
+{
+  "packages": [
+    "mjml-django-extensions/lib/DjangoBlock.js",
+    "mjml-django-extensions/lib/DjangoIf.js",
+    "mjml-django-extensions/lib/DjangoTrans.js",
+    "mjml-django-extensions/lib/DjangoBlockTrans.js",
+    "mjml-django-extensions/lib/DjangoTransButton.js",
+    "mjml-django-extensions/lib/DjangoInclude.js"
+  ]
+}

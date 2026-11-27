@@ -51,10 +51,13 @@ use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use mjmx::{
-    Diagnostic, FontFace, FormatOptions, InlineOptions, MinifyOptions, MjmlCompat, PreserveTag,
-    RenderOptions, Severity, ValidationLevel,
+    ComponentLookup, Diagnostic, FontFace, FormatOptions, InlineOptions, MinifyOptions, MjmlCompat,
+    PreserveTag, RenderOptions, Severity, ValidationLevel,
 };
 use mjmx_dev_server::DevOptions;
+use mjmx_plugin_host::{
+    HostConfig, HostError, HostHandle, JS_RUNTIME_ENV, JsRuntime, runtime_from_env,
+};
 use serde::de::{MapAccess, Visitor};
 
 mod watch;
@@ -402,6 +405,79 @@ struct RenderArgs {
     /// connects to. Only enable it for templates you trust.
     #[arg(long)]
     allow_http_includes: bool,
+
+    #[command(flatten)]
+    plugins: PluginArgs,
+}
+
+/// The plugin flags shared by render, `lint` and `fmt`.
+#[derive(Debug, Args)]
+struct PluginArgs {
+    /// The `.mjmlconfig` whose plugin packages to load. Without it, a `.mjmlconfig`
+    /// in the current directory is used, as mjml does. Plugins run in the runtime
+    /// `--js-runtime` names (Node by default). [mjml: `mjmlConfigPath`]
+    #[arg(long, value_name = "PATH")]
+    config: Option<PathBuf>,
+
+    /// Do not look for a `.mjmlconfig` in the current directory: use builtin
+    /// components only, as before plugin support. [mjmx extension]
+    #[arg(long, conflicts_with = "config")]
+    no_plugins: bool,
+
+    /// Seconds to wait for each plugin request before giving up. [mjmx extension]
+    #[arg(long, value_name = "SECONDS", default_value_t = 10,
+          value_parser = clap::value_parser!(u64).range(1..))]
+    js_timeout: u64,
+
+    /// The JavaScript runtime plugins run in: node, bun or deno, looked up on
+    /// `PATH`. `MJMX_JS_RUNTIME=<path>` names the binary instead; its runtime is
+    /// read from the file name unless this flag says. [mjmx extension]
+    #[arg(long, value_name = "RUNTIME")]
+    js_runtime: Option<JsRuntime>,
+}
+
+/// Whether a plugin config was found in the current directory or named with
+/// `--config`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Discovered {
+    Yes,
+    No,
+}
+
+/// Whether a command runs the config's preprocessors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Preprocessors {
+    /// As mjml: only for a config named with `--config`.
+    FromConfig,
+    /// Never, and without the host's note (formatting is source to source).
+    Off,
+}
+
+impl PluginArgs {
+    /// The plugin config to load: `--config`, else `.mjmlconfig` in the current
+    /// directory unless `--no-plugins`. The flag says whether it was discovered:
+    /// mjml runs preprocessors only from a config it was given.
+    fn plugin_config(&self) -> Option<(PathBuf, Discovered)> {
+        if let Some(path) = &self.config {
+            return Some((path.clone(), Discovered::No));
+        }
+        if self.no_plugins {
+            return None;
+        }
+        std::env::current_dir()
+            .ok()
+            .and_then(|dir| HostHandle::discover(&dir))
+            .map(|path| (path, Discovered::Yes))
+    }
+
+    /// Start the host for the config, if there is one. `Err` carries the message the
+    /// command prints before exiting non zero.
+    fn start(&self, preprocessors: Preprocessors) -> Result<Option<HostHandle>, String> {
+        match self.plugin_config() {
+            None => Ok(None),
+            Some((path, discovered)) => start_host(&path, discovered, preprocessors, self),
+        }
+    }
 }
 
 impl RenderArgs {
@@ -434,6 +510,9 @@ impl RenderArgs {
 struct LintArgs {
     /// Input `.mjml` file. Reads from stdin when omitted.
     input: Option<PathBuf>,
+
+    #[command(flatten)]
+    plugins: PluginArgs,
 }
 
 /// Arguments for the `fmt` subcommand.
@@ -453,6 +532,9 @@ struct FmtArgs {
     /// Spaces per indentation level. [mjmx extension: mjml has no formatter]
     #[arg(long, value_name = "N", default_value_t = FormatOptions::default().indent_width)]
     indent_width: usize,
+
+    #[command(flatten)]
+    plugins: PluginArgs,
 }
 
 /// Arguments for the `migrate` subcommand.
@@ -493,6 +575,9 @@ struct DevArgs {
     /// render path accepts, so what you preview is what `mjmx <file>` produces.
     #[command(flatten)]
     options: RenderOptionArgs,
+
+    #[command(flatten)]
+    plugins: PluginArgs,
 }
 
 fn main() -> ExitCode {
@@ -525,10 +610,18 @@ fn run_dev(args: DevArgs) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let plugins = match session_host_config(&args.plugins) {
+        Ok(plugins) => plugins,
+        Err(err) => {
+            eprintln!("mjmx: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
     let options = DevOptions {
         port: args.port,
         open: args.open,
         render,
+        plugins,
     };
 
     match mjmx_dev_server::run(args.input, options) {
@@ -550,10 +643,21 @@ fn run_fmt(args: &FmtArgs) -> ExitCode {
         }
     };
 
+    let host = match args.plugins.start(Preprocessors::Off) {
+        Ok(host) => host,
+        Err(err) => {
+            eprintln!("mjmx: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
     let format_options = FormatOptions {
         indent_width: args.indent_width,
     };
-    let formatted = match mjmx::format(&source, &format_options) {
+    let formatted = match &host {
+        Some(host) => mjmx::format_with_components(&source, &format_options, host),
+        None => mjmx::format(&source, &format_options),
+    };
+    let formatted = match formatted {
         Ok(formatted) => formatted,
         Err(diagnostics) => {
             print_diagnostics(&diagnostics);
@@ -642,7 +746,17 @@ fn run_lint(args: &LintArgs) -> ExitCode {
         }
     };
 
-    let diagnostics = mjmx::lint(&source);
+    let host = match args.plugins.start(Preprocessors::FromConfig) {
+        Ok(host) => host,
+        Err(err) => {
+            eprintln!("mjmx: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let diagnostics = match &host {
+        Some(host) => mjmx::lint_with_components(&source, host),
+        None => mjmx::lint(&source),
+    };
     print_diagnostics(&diagnostics);
     if has_errors(&diagnostics) {
         ExitCode::FAILURE
@@ -669,11 +783,20 @@ fn run_render(args: &RenderArgs) -> ExitCode {
         options.validation_level = ValidationLevel::Strict;
     }
 
-    // `--watch` is its own long-running mode: it re-reads the file itself and never
-    // writes to stdout, so it does not share the single-shot path below.
+    // `--watch` is its own long-running mode: it re-reads the file itself, owns its
+    // plugin host (restarting it as needed), and never writes to stdout, so it does not
+    // share the single-shot path below.
     if args.watch {
         return run_watch(args, &options);
     }
+
+    let host = match args.plugins.start(Preprocessors::FromConfig) {
+        Ok(host) => host,
+        Err(err) => {
+            eprintln!("mjmx: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     let source = match read_source(args.input_file()) {
         Ok(s) => s,
@@ -685,14 +808,22 @@ fn run_render(args: &RenderArgs) -> ExitCode {
 
     // A file input has a base directory, so `<mj-include>` resolves relative to it via
     // `render_file`; stdin has no base directory and uses the plain string renderer.
-    let rendered = match args.input_file() {
-        Some(path) if args.allow_http_includes => render_file_allow_http(path, &options),
-        Some(path) => mjmx::render_file_with_diagnostics(path, &options),
-        None if args.allow_http_includes => {
-            eprintln!("mjmx: --allow-http-includes requires a file input");
-            return ExitCode::FAILURE;
+    // With plugins, the host is the component lookup.
+    if args.allow_http_includes && args.input_file().is_none() {
+        eprintln!("mjmx: --allow-http-includes requires a file input");
+        return ExitCode::FAILURE;
+    }
+    let registry = host.as_ref().map(|host| host as &dyn ComponentLookup);
+    let rendered = match (args.input_file(), registry) {
+        (Some(path), registry) if args.allow_http_includes => {
+            render_file_allow_http(path, &options, registry)
         }
-        None => mjmx::render_with_diagnostics(&source, &options),
+        (Some(path), Some(host)) => {
+            mjmx::render_file_with_components_diagnostics(path, &options, host)
+        }
+        (None, Some(host)) => mjmx::render_with_components_diagnostics(&source, &options, host),
+        (Some(path), None) => mjmx::render_file_with_diagnostics(path, &options),
+        (None, None) => mjmx::render_with_diagnostics(&source, &options),
     };
 
     let (html, reported) = match rendered {
@@ -743,6 +874,58 @@ fn run_render(args: &RenderArgs) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// Start the plugin host for `config`, with the runtime from `MJMX_JS_RUNTIME` if set.
+/// The host config, its runtime from `--js-runtime` and `MJMX_JS_RUNTIME`. `Err` is
+/// the message the command prints before exiting.
+fn host_config(
+    config: &std::path::Path,
+    discovered: Discovered,
+    preprocessors: Preprocessors,
+    plugins: &PluginArgs,
+) -> Result<HostConfig, String> {
+    let (js_runtime, runtime) =
+        runtime_from_env(plugins.js_runtime).map_err(|err| format!("plugin host: {err}"))?;
+    Ok(HostConfig {
+        config: config.to_path_buf(),
+        runtime,
+        js_runtime,
+        timeout: std::time::Duration::from_secs(plugins.js_timeout),
+        run_preprocessors: preprocessors == Preprocessors::FromConfig
+            && discovered == Discovered::No,
+        quiet: preprocessors == Preprocessors::Off,
+    })
+}
+
+fn start_host(
+    config: &std::path::Path,
+    discovered: Discovered,
+    preprocessors: Preprocessors,
+    plugins: &PluginArgs,
+) -> Result<Option<HostHandle>, String> {
+    let host_config = host_config(config, discovered, preprocessors, plugins)?;
+    HostHandle::start(&host_config).map_err(|err| match err {
+        HostError::RuntimeNotFound(_) => {
+            format!("plugin host: {err} (choose one with --js-runtime or {JS_RUNTIME_ENV}=<path>)")
+        }
+        err => format!("plugin host: {err}"),
+    })
+}
+
+/// The config for a long running session (`--watch`, `mjmx dev`), its path canonical
+/// so file events can be matched to it. `Err` is printed before exiting.
+fn session_host_config(plugins: &PluginArgs) -> Result<Option<HostConfig>, String> {
+    let Some((config, discovered)) = plugins.plugin_config() else {
+        return Ok(None);
+    };
+    let canonical = config.canonicalize().map_err(|err| {
+        format!(
+            "plugin host: config not found: {} ({err})",
+            config.display()
+        )
+    })?;
+    host_config(&canonical, discovered, Preprocessors::FromConfig, plugins).map(Some)
+}
+
 /// The `--watch` mode of the render path: recompile the file to disk on every change.
 ///
 /// mjml's watch always writes to a file — to `--output` if given, otherwise to
@@ -762,7 +945,14 @@ fn run_watch(args: &RenderArgs, options: &RenderOptions) -> ExitCode {
         Some(path) => watch::OutputTarget::File(path.clone()),
         None => watch::OutputTarget::Derived(watch::derive_output_path(input)),
     };
-    watch::run(input, output, options)
+    let plugins = match session_host_config(&args.plugins) {
+        Ok(plugins) => plugins,
+        Err(err) => {
+            eprintln!("mjmx: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    watch::run(input, output, options, plugins)
 }
 
 /// Render with network includes enabled — the `--allow-http-includes` path.
@@ -774,8 +964,14 @@ fn run_watch(args: &RenderArgs, options: &RenderOptions) -> ExitCode {
 fn render_file_allow_http(
     path: &std::path::Path,
     options: &RenderOptions,
+    registry: Option<&dyn ComponentLookup>,
 ) -> Result<(String, Vec<Diagnostic>), Vec<Diagnostic>> {
-    mjmx::render_file_allow_http_with_diagnostics(path, options)
+    match registry {
+        Some(registry) => {
+            mjmx::render_file_allow_http_with_components_diagnostics(path, options, registry)
+        }
+        None => mjmx::render_file_allow_http_with_diagnostics(path, options),
+    }
 }
 
 /// The no-network build's stand-in for `render_file_allow_http`.
@@ -783,6 +979,7 @@ fn render_file_allow_http(
 fn render_file_allow_http(
     _path: &std::path::Path,
     _options: &RenderOptions,
+    _registry: Option<&dyn ComponentLookup>,
 ) -> Result<(String, Vec<Diagnostic>), Vec<Diagnostic>> {
     Err(vec![Diagnostic::error(
         "this mjmx was built without HTTP include support; \
@@ -1620,5 +1817,56 @@ mod tests {
             panic!("expected the migrate subcommand");
         };
         assert_eq!(args.indent_width, FormatOptions::default().indent_width);
+    }
+
+    #[test]
+    fn plugin_flags_parse() {
+        let args = render_args(&["in.mjml", "--config", "x/.mjmlconfig", "--js-timeout", "5"]);
+        assert_eq!(args.plugins.config, Some(PathBuf::from("x/.mjmlconfig")));
+        assert_eq!(args.plugins.js_timeout, 5);
+        assert_eq!(
+            args.plugins.plugin_config(),
+            Some((PathBuf::from("x/.mjmlconfig"), Discovered::No))
+        );
+        assert_eq!(render_args(&["in.mjml"]).plugins.js_timeout, 10);
+    }
+
+    #[test]
+    fn lint_and_fmt_take_the_plugin_flags() {
+        for command in ["lint", "fmt"] {
+            let cli = Cli::try_parse_from([
+                "mjmx",
+                command,
+                "in.mjml",
+                "--config",
+                "c",
+                "--js-timeout",
+                "3",
+            ])
+            .expect(command);
+            let plugins = match cli.command {
+                Some(Command::Lint(args)) => args.plugins,
+                Some(Command::Fmt(args)) => args.plugins,
+                other => panic!("{command}: {other:?}"),
+            };
+            assert_eq!(plugins.config, Some(PathBuf::from("c")));
+            assert_eq!(plugins.js_timeout, 3);
+        }
+    }
+
+    #[test]
+    fn a_zero_js_timeout_is_rejected() {
+        assert!(Cli::try_parse_from(["mjmx", "in.mjml", "--js-timeout", "0"]).is_err());
+    }
+
+    #[test]
+    fn no_plugins_skips_discovery_and_conflicts_with_config() {
+        assert_eq!(
+            render_args(&["in.mjml", "--no-plugins"])
+                .plugins
+                .plugin_config(),
+            None
+        );
+        assert!(Cli::try_parse_from(["mjmx", "in.mjml", "--no-plugins", "--config", "x"]).is_err());
     }
 }

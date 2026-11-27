@@ -38,12 +38,31 @@ pub use attributes::AttributesRegistry;
 pub use head::{DEFAULT_BREAKPOINT, FontFace, HeadData, HtmlAttributeRule};
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use mjmx_ast::{Document, Element, Node};
 use mjmx_diagnostics::Diagnostic;
 use mjmx_span::GetSpan;
 use mjmx_syntax::{Length, MjmlTag};
+
+/// mjml's `globalData.classes`: each `<mj-class>` name with its attributes, both
+/// sorted by name. Pairs rather than maps keep the wasm build small.
+pub type ClassMap = Vec<(String, Vec<(String, String)>)>;
+
+/// An element's attributes split the way mjml hands them to a component constructor.
+///
+/// A plugin component applies its own `defaultAttributes` on top, which only the plugin
+/// knows, so it needs the layers apart rather than one resolved value per name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SplitAttrs<'a> {
+    /// mjml's `applyAttributes` result without class defaults: the `mj-attributes` row
+    /// for the tag, overlaid by `mj-class` values, overlaid by inline attributes.
+    pub attributes: Vec<(&'a str, Cow<'a, str>)>,
+    /// The `mj-all` row, mjml's `globalAttributes`.
+    pub global: Vec<(&'a str, &'a str)>,
+    /// The inline attributes, mjml's `rawAttrs`.
+    pub raw: Vec<(&'a str, &'a str)>,
+}
 
 /// The result of analysing a [`Document`]: aggregated head data plus the attribute
 /// resolver, all borrowing the document's arena for lifetime `'a`.
@@ -202,6 +221,26 @@ impl<'a> Semantic<'a> {
         &self.attributes
     }
 
+    /// mjml's `globalData.classes`: each `<mj-class>` name to its attributes, with
+    /// sorted keys (mjml keeps insertion order; the registry does not record it).
+    #[must_use]
+    pub fn class_map(&self) -> ClassMap {
+        let mut map: ClassMap = self
+            .attributes
+            .classes()
+            .map(|(name, attrs)| {
+                let mut attrs: Vec<(String, String)> = attrs
+                    .iter()
+                    .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                    .collect();
+                attrs.sort_unstable();
+                (name.to_string(), attrs)
+            })
+            .collect();
+        map.sort_unstable();
+        map
+    }
+
     /// Resolve attribute `name` on body element `el`.
     ///
     /// Applies the documented precedence — inline > `mj-class` > per-tag > `mj-all` >
@@ -296,6 +335,57 @@ impl<'a> Semantic<'a> {
             .into_iter()
             .filter_map(|name| self.attribute(el, name, None).map(|value| (name, value)))
             .collect()
+    }
+
+    /// The attribute layers of `el` as mjml's constructor receives them, each sorted by
+    /// name. `mj-class` is dropped from every layer, as mjml drops it; a valueless
+    /// inline attribute is `""`, as in mjml. Class defaults (`<mj-class>` children) are
+    /// not included.
+    #[must_use]
+    pub fn split_attributes(&self, el: &Element<'a>) -> SplitAttrs<'a> {
+        let tag = el.raw_tag.as_str();
+        let raw: Vec<(&'a str, &'a str)> = el
+            .attributes
+            .iter()
+            .filter(|attr| attr.name.as_str() != "mj-class")
+            .map(|attr| (attr.name.as_str(), attr.value_str().unwrap_or("")))
+            .collect();
+
+        let mut attributes: BTreeMap<&'a str, Cow<'a, str>> = BTreeMap::new();
+        for name in self.attributes.per_tag_names(tag) {
+            if let Some(value) = self.attributes.per_tag(tag, name) {
+                attributes.insert(name, Cow::Borrowed(value));
+            }
+        }
+        if let Some(classes) = el.attr("mj-class") {
+            for name in self.attributes.class_names(classes) {
+                let value = if name == "css-class" {
+                    self.attributes.class_css_class(classes)
+                } else {
+                    self.attributes.class(classes, name).map(Cow::Borrowed)
+                };
+                if let Some(value) = value {
+                    attributes.insert(name, value);
+                }
+            }
+        }
+        for &(name, value) in &raw {
+            attributes.insert(name, Cow::Borrowed(value));
+        }
+
+        let global: BTreeMap<&'a str, &'a str> = self
+            .attributes
+            .all_names()
+            .filter_map(|name| self.attributes.all(name).map(|value| (name, value)))
+            .collect();
+        let mut raw = raw;
+        raw.sort_by_key(|&(name, _)| name);
+
+        SplitAttrs {
+            attributes: attributes.into_iter().collect(),
+            global: global.into_iter().collect(),
+            raw,
+        }
     }
 }
 
@@ -542,5 +632,76 @@ mod tests {
         );
         assert_eq!(sem.head().styles, vec![".p{color:red}".to_string()]);
         assert_eq!(sem.head().inline_styles, vec![".i{color:blue}".to_string()]);
+    }
+
+    #[test]
+    fn class_map_lists_mj_class_rows() {
+        let alloc = Allocator::new();
+        let src = "<mjml><mj-head><mj-attributes>\
+            <mj-class name=\"b\" color=\"red\" />\
+            <mj-class name=\"a\" size=\"1\" />\
+            <mj-class name=\"b\" padding=\"2px\" />\
+            <mj-text color=\"blue\" />\
+            </mj-attributes></mj-head><mj-body></mj-body></mjml>";
+        let map = analyse(src, &alloc).class_map();
+        let rows: Vec<(&str, Vec<(&str, &str)>)> = map
+            .iter()
+            .map(|(name, attrs)| {
+                let attrs = attrs
+                    .iter()
+                    .map(|(k, v)| (k.as_str(), v.as_str()))
+                    .collect();
+                (name.as_str(), attrs)
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                ("a", vec![("size", "1")]),
+                ("b", vec![("color", "red"), ("padding", "2px")]),
+            ]
+        );
+        let empty = analyse("<mjml><mj-body></mj-body></mjml>", &alloc).class_map();
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn split_attributes_layers_like_mjml() {
+        let alloc = Allocator::new();
+        let src = "<mjml><mj-head><mj-attributes>\
+            <mj-all font-family=\"Arial\" />\
+            <mj-x color=\"red\" align=\"left\" />\
+            <mj-class name=\"a\" css-class=\"one\" size=\"1\" />\
+            <mj-class name=\"b\" css-class=\"two\" size=\"2\" />\
+            </mj-attributes></mj-head><mj-body>\
+            <mj-x mj-class=\"a b\" align=\"right\" flag></mj-x>\
+            </mj-body></mjml>";
+        let sem = analyse(src, &alloc);
+        let parsed = mjmx_parser::parse(src, &alloc);
+        let root = parsed.document.root_element().expect("mjml");
+        let body = root
+            .element_children()
+            .find(|e| e.tag == MjmlTag::MjBody)
+            .expect("body");
+        let el = body.element_children().next().expect("mj-x");
+
+        let split = sem.split_attributes(el);
+        let attributes: Vec<(&str, &str)> = split
+            .attributes
+            .iter()
+            .map(|(n, v)| (*n, v.as_ref()))
+            .collect();
+        assert_eq!(
+            attributes,
+            [
+                ("align", "right"),
+                ("color", "red"),
+                ("css-class", "one two"),
+                ("flag", ""),
+                ("size", "2"),
+            ]
+        );
+        assert_eq!(split.global, [("font-family", "Arial")]);
+        assert_eq!(split.raw, [("align", "right"), ("flag", "")]);
     }
 }

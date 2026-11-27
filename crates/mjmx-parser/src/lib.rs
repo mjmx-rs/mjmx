@@ -70,8 +70,26 @@ pub struct ParserReturn<'a> {
 /// of behaviors and recovery rules.
 #[must_use]
 pub fn parse<'a>(source: &'a str, allocator: &'a Allocator) -> ParserReturn<'a> {
+    parse_with(source, allocator, &ParseOptions::default())
+}
+
+/// Options for [`parse_with`].
+#[derive(Debug, Default, Clone, Copy)]
+pub struct ParseOptions<'o> {
+    /// Raw tags whose body is raw content, beyond the builtin ending tags: plugin
+    /// components declaring mjml's `endingTag`.
+    pub extra_ending: &'o [&'o str],
+}
+
+/// [`parse`] with options.
+#[must_use]
+pub fn parse_with<'a>(
+    source: &'a str,
+    allocator: &'a Allocator,
+    options: &ParseOptions<'_>,
+) -> ParserReturn<'a> {
     let builder = mjmx_ast::AstBuilder::new(allocator);
-    let mut parser = Parser::new(source, builder);
+    let mut parser = Parser::new(source, builder).with_extra_ending(options.extra_ending);
     let document = parser.parse_document();
     ParserReturn {
         document,
@@ -237,5 +255,56 @@ mod tests {
         let doc = parse_ok("<!DOCTYPE html><mjml></mjml>", &alloc);
         assert_eq!(doc.children.len(), 1);
         assert_eq!(only_element(&doc.children[0]).tag, MjmlTag::Mjml);
+    }
+
+    /// The single element child of `mj-body` in `src`, parsed with `options`.
+    fn body_child<'a>(
+        src: &'a str,
+        alloc: &'a Allocator,
+        options: &ParseOptions<'_>,
+    ) -> &'a mjmx_ast::Element<'a> {
+        let ret = parse_with(src, alloc, options);
+        assert!(
+            ret.errors.is_empty(),
+            "expected no errors, got: {:?}",
+            ret.errors
+        );
+        let body = ret
+            .document
+            .root_element()
+            .expect("mjml")
+            .element_children()
+            .next()
+            .expect("mj-body");
+        body.element_children().next().expect("child")
+    }
+
+    #[test]
+    fn extra_ending_tag_keeps_its_body_verbatim() {
+        let alloc = Allocator::new();
+        let src = "<mjml><mj-body><mj-x><b>a</b></mj-x></mj-body></mjml>";
+        let el = body_child(
+            src,
+            &alloc,
+            &ParseOptions {
+                extra_ending: &["mj-x"],
+            },
+        );
+        assert_eq!(el.children.len(), 1);
+        match &el.children[0] {
+            Node::Text(t) => assert_eq!(t.value.as_str(), "<b>a</b>"),
+            other => panic!("expected single text child, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unknown_tag_body_parses_as_elements_by_default() {
+        let alloc = Allocator::new();
+        let src = "<mjml><mj-body><mj-x><b>a</b></mj-x></mj-body></mjml>";
+        let el = body_child(src, &alloc, &ParseOptions::default());
+        assert_eq!(
+            el.element_children().next().expect("b").raw_tag.as_str(),
+            "b"
+        );
     }
 }

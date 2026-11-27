@@ -1,0 +1,7 @@
+<mjml><mj-body>
+  <mj-section><mj-column>
+    <mj-chart cht="p3" chd="t:60,40" chs="400x200" chl="Hello|World" />
+  </mj-column><mj-column>
+    <mj-text>Next to the chart</mj-text>
+  </mj-column></mj-section>
+</mj-body></mjml>

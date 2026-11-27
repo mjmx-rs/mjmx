@@ -24,7 +24,10 @@
 //! - **`class`**: compared as a set of tokens (order-independent).
 //! - **Tag names / doctype**: case-insensitive.
 //! - **Comments** (incl. MSO conditionals): inner content compared after
-//!   whitespace-collapse — they are structural and must match.
+//!   whitespace-collapse — they are structural and must match. Inside an Outlook
+//!   conditional (`[if ...]`), whitespace next to a tag boundary is also dropped, as
+//!   it is between real tags: js-beautify re-indents some conditional contents and
+//!   not others, which is formatting, not rendering.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -148,6 +151,32 @@ fn collapse_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// A comment's text for comparison: whitespace collapsed, and inside an Outlook
+/// conditional also dropped where it touches a tag boundary (`> <`, ` >`, ` />`).
+fn canon_comment(text: &str) -> String {
+    let collapsed = collapse_ws(text);
+    if !collapsed.starts_with("[if") {
+        return collapsed;
+    }
+    let chars: Vec<char> = collapsed.chars().collect();
+    let mut out = String::with_capacity(collapsed.len());
+    for (i, &c) in chars.iter().enumerate() {
+        if c == ' ' {
+            let prev = i.checked_sub(1).map(|j| chars[j]);
+            let next = chars.get(i + 1).copied();
+            let next2 = chars.get(i + 2).copied();
+            let at_boundary = prev == Some('>')
+                || matches!(next, Some('<' | '>'))
+                || (next == Some('/') && next2 == Some('>'));
+            if at_boundary {
+                continue;
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// Canonicalize a single `style` declaration: trim around the first colon and
 /// collapse whitespace in the value, so `width: 100%` == `width:100%`.
 fn canon_declaration(decl: &str) -> String {
@@ -182,26 +211,60 @@ fn canon_attr(name: &str, value: &str) -> AttrValue {
     }
 }
 
+/// The text of a `<style>` element for comparison: whitespace collapsed, then dropped
+/// next to `{`, `}`, `;` and `,`, after `:` and before `!`. js-beautify reformats
+/// plugin CSS this way; a space before `:` or between selectors is kept, since it is a
+/// descendant combinator.
+fn canon_css(text: &str) -> String {
+    let collapsed = collapse_ws(text);
+    let chars: Vec<char> = collapsed.chars().collect();
+    let mut out = String::with_capacity(collapsed.len());
+    for (i, &c) in chars.iter().enumerate() {
+        if c == ' ' {
+            let before = out.chars().last();
+            let after = chars.get(i + 1).copied();
+            let drop_after = matches!(before, Some('{' | '}' | ';' | ',' | ':'));
+            let drop_before = matches!(after, Some('{' | '}' | ';' | ',' | '!'));
+            if drop_after || drop_before {
+                continue;
+            }
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// Normalize a raw event stream: drop insignificant whitespace text, collapse
 /// remaining text/comments, lower-case tag names, and canonicalize attributes.
 fn normalize(events: &[Event]) -> Vec<NEvent> {
     let mut out = Vec::with_capacity(events.len());
+    let mut in_style = false;
     for ev in events {
         match ev {
             Event::DocType { text, .. } => {
                 out.push(NEvent::DocType(collapse_ws(text).to_ascii_lowercase()));
             }
             Event::Text { text, .. } => {
-                let collapsed = collapse_ws(text);
+                let collapsed = if in_style {
+                    canon_css(text)
+                } else {
+                    collapse_ws(text)
+                };
                 if !collapsed.is_empty() {
                     out.push(NEvent::Text(collapsed));
                 }
             }
-            Event::Comment { text, .. } => out.push(NEvent::Comment(collapse_ws(text))),
-            Event::Close { tag, .. } => out.push(NEvent::Close {
-                tag: tag.to_ascii_lowercase(),
-            }),
+            Event::Comment { text, .. } => out.push(NEvent::Comment(canon_comment(text))),
+            Event::Close { tag, .. } => {
+                if tag.eq_ignore_ascii_case("style") {
+                    in_style = false;
+                }
+                out.push(NEvent::Close {
+                    tag: tag.to_ascii_lowercase(),
+                });
+            }
             Event::Open { tag, attrs, .. } => {
+                in_style = tag.eq_ignore_ascii_case("style");
                 let mut map = BTreeMap::new();
                 for attr in attrs {
                     let name = attr.name.to_ascii_lowercase();

@@ -9,8 +9,9 @@ authors.workspace = true
 description = "Local dev server for mjmx: live browser preview of an .mjml file with WebSocket hot-reload (the `mjmx dev` tool)."
 
 [dependencies]
-mjmx.workspace = true
+mjmx = { workspace = true, features = ["plugins"] }
 mjmx-diagnostics.workspace = true
+mjmx-plugin-host.workspace = true
 tokio.workspace = true
 axum.workspace = true
 notify.workspace = true

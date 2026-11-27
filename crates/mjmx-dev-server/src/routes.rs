@@ -9,7 +9,7 @@
 //!   preview (click-to-source), answered from an [`mjmx::SourceMap`].
 
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use axum::Json;
 use axum::Router;
@@ -18,6 +18,8 @@ use axum::extract::{Query, State};
 use axum::response::{Html, Response};
 use axum::routing::get;
 use mjmx::RenderOptions;
+use mjmx_diagnostics::Diagnostic;
+use mjmx_plugin_host::{HostSlot, Restart};
 use tokio::sync::broadcast;
 
 use crate::page;
@@ -32,6 +34,10 @@ pub struct AppState {
     /// Broadcast channel the watcher publishes reload notifications on; each
     /// WebSocket connection subscribes to a fresh receiver.
     pub reload_tx: broadcast::Sender<()>,
+    /// The session's plugin host, shared with the watcher.
+    pub host: Arc<Mutex<HostSlot>>,
+    /// Whether a plugin config is loaded, whatever the host's state.
+    pub plugins_on: bool,
 }
 
 /// Build the router wired to `state`.
@@ -72,6 +78,13 @@ struct WhenceQuery {
 
 /// The body of [`whence`], factored out so it is testable without a live server.
 fn lookup_offset(state: &AppState, offset: usize) -> serde_json::Value {
+    // Source maps take no component registry; refused whenever a config is loaded,
+    // even one whose document uses no plugin tag.
+    if state.plugins_on {
+        return serde_json::json!({
+            "error": "source lookup is off when a plugin config is loaded",
+        });
+    }
     if state.options.minify || state.options.beautify {
         return serde_json::json!({
             "error": "source lookup is unavailable while --minify/--beautify is active: \
@@ -108,8 +121,19 @@ async fn shell() -> Html<&'static str> {
 }
 
 /// `GET /preview` — render the file right now and return the HTML (or an error page).
+///
+/// Renders on a blocking thread (a plugin render waits on Node) and never retries a
+/// failed host start: that is the watcher's job, on the next change.
 async fn preview(State(state): State<AppState>) -> Html<String> {
-    Html(page::render_preview(&state.path, &state.options))
+    let rendered = tokio::task::spawn_blocking(move || {
+        page::render_in_slot(&state.path, &state.options, &state.host, Restart::Never)
+    })
+    .await;
+    Html(match rendered {
+        Ok(Ok(html)) => html,
+        Ok(Err(diagnostics)) => page::error_page(&diagnostics),
+        Err(_) => page::error_page(&[Diagnostic::error("the render panicked")]),
+    })
 }
 
 /// `GET /livereload` — upgrade to a WebSocket subscribed to reload notifications.
@@ -159,6 +183,8 @@ mod tests {
             path: Arc::new(path),
             options: RenderOptions::default(),
             reload_tx,
+            host: Arc::new(Mutex::new(HostSlot::new(None))),
+            plugins_on: false,
         }
     }
 
@@ -169,7 +195,7 @@ mod tests {
         let (reload_tx, _) = broadcast::channel(16);
         let state = slice_state(reload_tx);
 
-        let html = page::render_preview(&state.path, &state.options);
+        let html = page::render_preview(&state.path, &state.options, Ok(None));
         let offset = html.find("Hello world").expect("preview renders the text");
 
         let answer = lookup_offset(&state, offset);
@@ -199,15 +225,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn whence_refuses_when_plugins_are_loaded() {
+        let (reload_tx, _) = broadcast::channel(16);
+        let mut state = slice_state(reload_tx);
+        state.plugins_on = true;
+        let answer = lookup_offset(&state, 0);
+        assert!(
+            answer["error"].as_str().unwrap().contains("plugin config"),
+            "{answer}"
+        );
+    }
+
     /// Boot the real router on an ephemeral port and fetch `/preview` over a raw
     /// TCP HTTP/1.0 request (no HTTP-client dependency), asserting a 200 with the
     /// rendered email body.
-    #[tokio::test]
-    async fn preview_route_serves_rendered_html() {
+    /// Serve `state`'s router on an ephemeral port and fetch `/preview` over a raw
+    /// HTTP/1.0 request, returning the whole response.
+    async fn fetch_preview(state: AppState) -> String {
         use std::io::{Read, Write};
 
-        let (reload_tx, _) = broadcast::channel(16);
-        let app = router(slice_state(reload_tx));
+        let app = router(state);
 
         let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
             .await
@@ -229,8 +267,55 @@ mod tests {
         .await
         .unwrap();
 
+        server.abort();
+        body
+    }
+
+    #[tokio::test]
+    async fn preview_route_serves_rendered_html() {
+        let (reload_tx, _) = broadcast::channel(16);
+        let body = fetch_preview(slice_state(reload_tx)).await;
         assert!(body.contains("200"), "expected 200 status, got:\n{body}");
         assert!(body.contains("Hello world"));
-        server.abort();
+    }
+
+    /// Whether Node and the plugin fixtures' packages are there; with
+    /// `MJMX_REQUIRE_NODE=1` (as `make plugin-test` sets) their absence fails.
+    fn node_ready() -> bool {
+        let node = std::process::Command::new("node")
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| out.status.success());
+        let installed = plugins_dir().join("node_modules").is_dir();
+        let ready = node && installed;
+        assert!(
+            ready || std::env::var("MJMX_REQUIRE_NODE").as_deref() != Ok("1"),
+            "MJMX_REQUIRE_NODE=1 but node or fixtures/plugins/node_modules is missing"
+        );
+        ready
+    }
+
+    fn plugins_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/plugins")
+    }
+
+    #[tokio::test]
+    async fn preview_route_renders_plugins() {
+        if !node_ready() {
+            return;
+        }
+        let case = plugins_dir().join("_host/fragment");
+        let config = mjmx_plugin_host::HostConfig::new(case.join(".mjmlconfig"));
+        let (reload_tx, _) = broadcast::channel(16);
+        let state = AppState {
+            path: Arc::new(case.join("dev.mjml")),
+            options: RenderOptions::default(),
+            reload_tx,
+            host: Arc::new(Mutex::new(HostSlot::new(Some(config)))),
+            plugins_on: true,
+        };
+        let body = fetch_preview(state).await;
+        assert!(body.contains("from a plugin"), "{body}");
+        assert!(!body.contains("mjmx build failed"), "{body}");
     }
 }

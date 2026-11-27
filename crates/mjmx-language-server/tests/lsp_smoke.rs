@@ -32,7 +32,11 @@ struct Session {
 
 impl Session {
     fn start() -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_mjmx-language-server"))
+        Self::start_with(Command::new(env!("CARGO_BIN_EXE_mjmx-language-server")))
+    }
+
+    fn start_with(mut command: Command) -> Self {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -235,4 +239,133 @@ fn a_real_session_over_stdio_publishes_diagnostics_for_a_bad_document() {
 
     let status = session.wait_for_exit();
     assert!(status.success(), "server exited with {status}");
+}
+
+fn plugins_dir() -> std::path::PathBuf {
+    std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/plugins")
+}
+
+/// Whether Node and the plugin fixtures' packages are there; with
+/// `MJMX_REQUIRE_NODE=1` (as `make plugin-test` sets) their absence fails.
+fn node_ready() -> bool {
+    let node = Command::new("node")
+        .arg("--version")
+        .output()
+        .is_ok_and(|out| out.status.success());
+    let ready = node && plugins_dir().join("node_modules").is_dir();
+    assert!(
+        ready || std::env::var("MJMX_REQUIRE_NODE").as_deref() != Ok("1"),
+        "MJMX_REQUIRE_NODE=1 but node or fixtures/plugins/node_modules is missing"
+    );
+    ready
+}
+
+/// Open `dev.mjml` in a session started with `options`; its published diagnostics.
+fn plugin_doc_diagnostics(options: Value) -> Vec<Value> {
+    let case = plugins_dir().join("_host/fragment");
+    let text = std::fs::read_to_string(case.join("dev.mjml")).expect("fixture");
+    let mut session = Session::start();
+    session.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "processId": null,
+            "rootUri": null,
+            "capabilities": {},
+            "initializationOptions": options
+        }
+    }));
+    session.wait_for("the initialize response", is_response(1));
+    session.send(&json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }));
+    session.send(&json!({
+        "jsonrpc": "2.0",
+        "method": "textDocument/didOpen",
+        "params": { "textDocument": {
+            "uri": "file:///plugins/dev.mjml", "languageId": "mjml", "version": 1, "text": text
+        }}
+    }));
+    let published = session.wait_for("publishDiagnostics", |message| {
+        message.get("method") == Some(&json!("textDocument/publishDiagnostics"))
+    });
+    published["params"]["diagnostics"]
+        .as_array()
+        .expect("a diagnostics array")
+        .clone()
+}
+
+#[test]
+fn a_named_plugin_config_makes_its_tags_known() {
+    if !node_ready() {
+        return;
+    }
+    let config = plugins_dir()
+        .join("_host/fragment/.mjmlconfig")
+        .canonicalize()
+        .expect("fixture");
+    let with = plugin_doc_diagnostics(json!({ "mjmlConfigPath": config }));
+    assert!(with.is_empty(), "{with:#?}");
+    let without = plugin_doc_diagnostics(Value::Null);
+    assert!(
+        without
+            .iter()
+            .any(|d| d["message"].as_str().unwrap_or("").contains("mj-frag-text")),
+        "{without:#?}"
+    );
+}
+
+#[test]
+fn a_config_that_fails_to_load_is_logged_as_a_warning() {
+    let mut session = Session::start();
+    session.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "processId": null,
+            "rootUri": null,
+            "capabilities": {},
+            "initializationOptions": { "mjmlConfigPath": "/no/such/.mjmlconfig" }
+        }
+    }));
+    session.wait_for("the initialize response", is_response(1));
+    session.send(&json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }));
+    let logged = session.wait_for("the warning", |message| {
+        message.get("method") == Some(&json!("window/logMessage"))
+            && message["params"]["type"] == json!(2)
+    });
+    let text = logged["params"]["message"].as_str().unwrap_or("");
+    assert!(text.starts_with("plugin host:"), "{logged:#}");
+    assert!(text.ends_with("running without plugins"), "{logged:#}");
+}
+
+#[test]
+fn a_missing_runtime_is_logged_with_the_env_hint() {
+    let config = plugins_dir()
+        .join("_host/fragment/.mjmlconfig")
+        .canonicalize()
+        .expect("fixture");
+    let mut command = Command::new(env!("CARGO_BIN_EXE_mjmx-language-server"));
+    command.env("MJMX_JS_RUNTIME", "/no/such/bun");
+    let mut session = Session::start_with(command);
+    session.send(&json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "processId": null,
+            "rootUri": null,
+            "capabilities": {},
+            "initializationOptions": { "mjmlConfigPath": config }
+        }
+    }));
+    session.wait_for("the initialize response", is_response(1));
+    session.send(&json!({ "jsonrpc": "2.0", "method": "initialized", "params": {} }));
+    let logged = session.wait_for("the warning", |message| {
+        message.get("method") == Some(&json!("window/logMessage"))
+            && message["params"]["type"] == json!(2)
+    });
+    let text = logged["params"]["message"].as_str().unwrap_or("");
+    assert!(text.contains("/no/such/bun"), "{logged:#}");
+    assert!(text.contains("set MJMX_JS_RUNTIME=<path>"), "{logged:#}");
 }

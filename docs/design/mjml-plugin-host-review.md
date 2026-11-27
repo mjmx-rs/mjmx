@@ -600,3 +600,300 @@ first carousel id (verified against `mjml@5.4.0`), so goldens are used unedited;
 exact node commands; exact fixture; specified two carousel test; byte baseline
 as step 0; explicit architecture doc edits; nits applied (no dedup in the new
 list, `pub(crate)` accessor, compat noted, single commit for test and fix).
+
+# Milestone 2 plan, round 1
+
+Target: `docs/design/mjml-plugin-host-m2.md`, the first milestone where a
+plugin runs (`mjml-msobutton`, a leaf). Its central change from the
+architecture doc: build on the existing Tier 1 custom component ABI
+(`ComponentLookup`, `CustomComponent`, `ComponentCx`) instead of a codegen
+`HostBridge` with a `plugins` feature, which also removes round 4's crate graph
+and feature gating blockers.
+
+Reviewers: implementation readiness (0 blockers, 8 majors, 9 nits), codebase
+details (1 blocker, 12 majors, 10 nits).
+
+Blocker: the plan said the umbrella threads `&dyn ComponentLookup` to the
+linter; it threads `Option<&dyn ComponentLookup>` and the linter sees only a
+name set. Majors: `default_attribute` lifetime; `Parser` change unspecified;
+host handle shape (`Arc` against `Mutex`, child ownership, manual `Debug`);
+protocol tests could not reach a private `Session`; environment variable races
+in tests; test plugins undefined; head kind tags undefined; content for non
+ending plugins; failure handling (dead session, `hello` timeout, exit status,
+missing config); discovery before `--watch` and the Node requirement regression;
+byte check before the CLI change; missing tests across parser, umbrella, cell
+defaults, host paths and CLI; fractional `containerWidth` unstated.
+
+Escalated and confirmed: mjml's `rawAttrs` omits `mj-class`
+(`mjml-core@5.4.0` `lib/index.js:735`), so the plan was right.
+
+## Resolution
+
+Status: resolved, all fixes accepted (auto accept) and applied as round 2.
+`render_custom_in_cell` takes `&'a dyn CustomComponent`; `Parser::with_extra_ending`;
+`Arc<Mutex<Session>>` with the session owning the child; protocol unit tests via
+`Session::from_parts`; `HostConfig.runtime`; `_host` test plugins; head tags
+stay unknown; content trimmed and only for ending tags (`mjml-parser-xml@5.4.0`
+`lib/index.js:322`); dead session after timeout; `ConfigNotFound`;
+`--no-plugins`; discovery before `--watch`; byte check after the CLI step;
+full test list; fractional width documented as a limit.
+
+# Milestone 3 plan, round 1
+
+Target: `docs/design/mjml-plugin-host-m3.md` (plugin containers render builtin
+children through `renderNode`; target `mjml-marketo`). Reviewers:
+implementation readiness (0 blockers, 8 majors, 9 nits), codebase details (1
+blocker, 10 majors, 8 nits). Both confirmed the borrow structure compiles and the
+mjml facts about `context.components`.
+
+Blocker: `renderNode` carried the node id in the message `id` key. Majors:
+`child_nodes` depth, order and comment/text content; the error path (flattened
+diagnostics, unrestored state); `writes_parent_cell` live for plugins; parent
+flag leaking through Tier 2 containers and silent behaviour change under layout
+parents; which tags get proxies; double head style registration by proxies;
+columns directly under a plugin; fixture reinstall on existing checkouts; an
+existing test contradicting the milestone; unreachable test oracles; unrecorded
+architecture doc decisions.
+
+Escalated and confirmed: the mjml-marketo facts (read from the 1.0.12 package:
+`main` exports both classes; `marketoContainer.js:55`, `marketoModule.js:58` call
+`renderChildren()` with no arguments).
+
+## Resolution
+
+Status: resolved, all fixes accepted (auto accept) and applied as round 2:
+`node` field; pre order full subtree with mjml's comment and text content;
+first nested `Diagnostic` returned; `ParentKind { Body, Cell, Layout }` with
+milestone 5 errors for layout parents and columns under plugins; `init {
+builtins }`; proxies clear head styles; lock aware fixture install; container
+test rewritten; codegen tests in `render.rs`; architecture doc decisions in step
+4.
+
+# Milestone 4 plan, round 1
+
+Target: `docs/design/mjml-plugin-host-m4.md` (`renderMJML` fragments; targets
+`mjml-qr-code`, `mjml-chartjs`, `mjml-chart`, `mjml-signoff`). Reviewers: two
+implementation readiness instances (0 blockers, 7 majors, 9 nits). Both
+confirmed the arena lifetime, the borrow structure across the round trip, the
+fragment cascade through the document head, and the no wrapper rule.
+
+Majors: `context.processing` arity and missing width; fragment comments follow
+mjml's parser default, not the document's `keepComments`; no recursion bound;
+divergences from mjml (unknown and unclosed tags, `options`) not recorded;
+errors naming the outer plugin for a host rendered child; diagnostics contract
+(which parse error, label, help, width failure); missing tests (nested throw,
+container in a fragment, bad width, `Mjml` error reply). Nits: `lib.rs` init
+closure, other `render_document*` callers, nested includes, `jsonToXML`
+attributes and escaping, patch site, ABI docs, class defaults in the signoff
+fixture, head style order in goldens, target packages unverified until install.
+
+## Resolution
+
+Status: resolved, all fixes accepted (auto accept) and applied as round 2:
+`processing(node, ctx)` with the width; comments forced on inside fragments;
+`MAX_FRAGMENT_DEPTH = 32`; a deliberate divergences list; the caller's
+`tagName` sent and used in the prefix; relabel contract stated; four tests
+added plus the recursion test; includes dropped at any depth by a `dispatch`
+arm; patch on each copy's `Component.prototype`; ABI docs; signoff class row
+attributes only; a golden failing only on head order moves its package to
+milestone 6; call sites rechecked in step 3.
+
+# Milestone 5a plan, round 1
+
+Target: `docs/design/mjml-plugin-host-m5a.md` (fragment root columns, columns
+under plugin containers, `mjml-bullet-list`, `mjml-django-extensions`,
+`mjml-cm`). Reviewers: implementation readiness and codebase details (1
+blocker, 8 important, 10 minor). Both confirmed the NaN analysis of a column
+without props and the content bug.
+
+Blocker: step 1 changed `render_node`'s signature before its caller and tests.
+Important: host tests relying on refusals; the failing content test in a step
+that cannot fix it; a section gutter does reach a column under a plugin;
+`nonRawSiblings` edge values; an untriggerable test; one shot state ordering;
+inline versus cascaded `width`; unowned milestone 5 items and a scope check
+(no corpus package puts a column directly under a plugin container). Minor:
+`"true"`/`"false"` boolean conversion, the padding path, the fragment root group
+reason, compile details, a shared content helper, how `_host` goldens join the
+corpus, group share precision, docs, unexercised package parts, `parseInt`
+drift.
+
+## Resolution
+
+Status: resolved, all fixes accepted (auto accept) and applied as round 2:
+columns and groups directly under a plugin container move to 5b with full
+`ChildPos` props, which removes the `render_node` and protocol changes (and
+with them the blocker and findings on `nonRawSiblings`, the untriggerable test
+and one shot state); the fragment root column renders through a helper with no
+context state, reading the cascaded `width`; the bugs (content and booleans,
+both fixed in step 1 with failing host tests first); gutter and `NaNpx` gaps
+recorded; 5b's list stated; `_host` goldens iteration spelled out; docs and
+messages listed; `django-blocktrans` added, `django-extends` skipped with its
+reason.
+
+# Milestone 5b plan, round 1
+
+Target: `docs/design/mjml-plugin-host-m5b.md` (plugins under layout
+containers, columns under plugin containers, `mjml-mailchimp`). Reviewers: two
+implementation readiness instances (3 blockers, 6 important, 8 minor). Both
+confirmed the reading of mjml's section, group and wrapper renderers, the
+props shape, and that counting only plugin children keeps builtin output.
+
+Blockers: the wrapper cell needs the wrapper's own width, which the plugin
+never received; `child_pos` set around the dispatch would reach plugins
+rendered inside the plugin's callbacks; the gutter refusal lived in the host,
+which never sees the gutter. Important: the group's `getElementWidth` branches
+and inputs; the `mobileWidth` merge owner; the exact counting predicate,
+comment indexes and the wrapper count; native `cell_from_parent` components
+and their existing test; `_host` goldens that only produce empty cells;
+missing error path tests. Minor: wording on counts, building columns directly,
+the section and group branch, wire shape and derives, tests and messages step
+4 touches, existing gaps, mailchimp's nested mjml 4, `mc:` attributes.
+
+## Resolution
+
+Status: resolved, all fixes accepted (auto accept) and applied as round 2:
+`Layout::Group { width, siblings }` and `Layout::Wrapper { width }`; `child_pos`
+taken once in `ComponentCx::new`; the gutter refused in codegen; a port of
+`getElementWidth` in the host; the host merges `mobileWidth`; the predicate
+stated, the wrapper count added, the comment index gap recorded; native
+components write their own cell through `child_pos()`, with tests;
+`_host/layout` exercises every cell branch, props and the missing props
+diagnostic; the remaining items written into the plan.
+
+# Milestone 6 plan, round 1
+
+Target: `docs/design/mjml-plugin-host-m6.md` (head plugins, the `mj-class`
+map, plugin media queries; `@ividence/mjml`, `mjml-bar-chart`,
+`mjml-image-hover`). Reviewers: implementation readiness and codebase details
+(1 blocker, 8 important, 12 minor). Both confirmed where the head pass fits in
+`render_impl`, that the parser needs only `ending_tags`, and the account of
+mjml's head processing.
+
+Blocker: the head hook's signature had no breakpoint for the request it
+sends. Important: head nodes would get the body cascade mjml never applies in
+the head; plugin media query order; the class map's order and source; the
+media query wire format; tests and fixtures the plan breaks or misnamed; the
+head error path; head node ids; direct versus nested head tags and strict
+mode. Minor: the ividence store rule, head `render()` output, class map edge
+cases, existing media query gaps, the unreachable gutter padding, architecture
+doc departures, unknown head tags, head timing, class map cost and exports,
+payload scope, a name clash, module state across documents.
+
+## Resolution
+
+Status: resolved, all fixes accepted (auto accept) and applied as round 2:
+`run_head_plugins(nodes, &PluginGlobals { breakpoint, classes })` returning
+`HeadPluginError { index, diagnostic }`; a head serializer with inline
+attributes only and id `-1`; sorted class map with its gaps recorded; media
+queries sent as strings, empty specs refused, order and dedupe gaps recorded;
+the broken tests named and replaced; head errors labelled on the failing
+element; direct children only in codegen and the linter, with a strict test;
+head `add` and `render()` output refused; the architecture doc departures
+listed.
+
+# Milestone 7 plan, round 1
+
+Target: `docs/design/mjml-plugin-host-m7.md` (preprocessors;
+`@checkthiscloud/mjml-i18n`). Reviewers: implementation readiness and mjml
+fidelity (3 blockers, 7 important, 7 minor). Both confirmed the config rules
+(preprocessors only with `mjmlConfigPath`, `.mjmlconfig.js` required), that
+partials get them, and that the root fits before `parse_with`.
+
+Blockers: a loader wrapper would also preprocess `css` and `html` includes; a
+throw in a partial would be a soft warning under the V5 sandbox; the CLI line
+note relied on code that does not exist. Important: host.mjs never learned
+whether preprocessors run; the CLI could not tell discovery from `--config`;
+error fixtures would break the golden harnesses; the partial test used a CLI
+only option; host errors and state; missing error tests; `<i18n>` placement.
+Minor: `if`/`for` support, feature gate, partial wrapping, state across
+renders, unpreprocessed `<i18n>` in CLI tests, wording, phasing.
+
+## Resolution
+
+Status: resolved, all fixes accepted (auto accept) and applied as round 2: the
+hook lives in `IncludeOptions` for mjml partials only, with a hard error path;
+no CLI line printing (offsets documented); an argv options slot carries
+`runPreprocessors`, which gates the function check and the note; `plugin_config`
+reports discovery; error cases carry no `input.mjml`; harnesses render with
+`filePath` and includes on so a partial gets a real mjml golden; a new
+`InvalidPreprocessors` error and fixed message texts; the missing tests;
+`<i18n>` directly under `<mjml>`; `if`/`for` in the fixture; a `plugins`
+feature on the umbrella; the remaining minors written in.
+
+# Milestone 8a plan, round 1
+
+Target: `docs/design/mjml-plugin-host-m8a.md` (plugins in `--watch`,
+`--allow-http-includes`, `lint`, `fmt`). Reviewers: implementation readiness
+and codebase details (1 blocker, 11 important, 3 minor). Both confirmed the fmt
+bug, the building blocks, and that clap flattening works.
+
+Blocker: the watch test's temp copy could not start a host, since the host
+resolves packages from the config's directory. Important: an existing test
+would hang; a formatter list separate from the parser's could drop content;
+`FormatOptions` callers; two hosts in watch mode; the watch path filter;
+host lifecycle cases; a racy, leaky watch test; lint and fmt failure policy and
+preprocessing; signatures; `--allow-http-includes` gaps and no build gate;
+missing fixtures. Minor: field naming, the failing test's step, wording and the
+unassigned strict lint check.
+
+## Resolution
+
+Status: resolved, all fixes accepted (auto accept) and applied as round 2: the
+watch copy lives in a gitignored `fixtures/plugins/_watch-*` directory with a
+Drop guard, stderr line sync and an atomic config swap; the old refusal test is
+deleted; `format_with(document, options, ending)` with one list for parse and
+format; watch owns its host, classifies `Change { None, Input, Config }`, and
+restarts a dead host; one failure policy; `quiet` for fmt; pinned signatures;
+a stdin error and wrapper for HTTP includes plus Makefile feature runs; a
+`preprocess-tag` fixture; strict corpus goldens in 8a.
+
+# Milestone 8b plan, round 1
+
+Target: `docs/design/mjml-plugin-host-m8b.md` (plugins in `mjmx dev` and
+`mjmx lsp`). Reviewers: two implementation readiness instances (0 blockers, 7
+important, 12 minor). Both confirmed `HostHandle` is `Send + Sync`, no crate
+cycle, wasm untouched, and a fixed lock order.
+
+Important: the slot copied from watch never started a host on its first
+`IfNeeded`; `/preview` retried failed starts on every load with no message to
+show; the dead host test killed nothing; the restart test could not see a
+replacement; the dev server's Node tests were not forced; `PluginTags` as a
+`ComponentLookup` had no consumer; error formats and signatures were open.
+Minor: missing config policy in dev, poisoning and panics, LSP host config,
+logging during `initialize` and guards across `.await`, an unobservable symbols
+test, fixture contents, the `/whence` rule, LSP stdio test details, Files
+omissions, restart timing, size notes, small hardening.
+
+## Resolution
+
+Status: resolved, all fixes accepted (auto accept) and applied as round 2:
+`State { NotStarted, Absent, Running, Failed(String) }` and `Restart { IfNeeded,
+Now, Never }`; `/preview` uses `Never`; `_host/exit` makes a host die;
+replacement observed through `_host/head`'s module state; `plugin-test` covers
+the dev server and the LSP; `PluginTags` is plain fields with helpers; error
+text, signatures, fingerprints and the remaining minors written into the plan.
+
+# Milestone 9 plan, round 1
+
+Target: `docs/design/mjml-plugin-host-m9.md` (Bun and Deno). Reviewers:
+implementation readiness and zoom out (0 blockers, 8 important, 6 minor).
+
+Important: a clap `env` default cannot parse `MJMX_JS_RUNTIME`, a path; no rule
+when the flag and the env path disagree; the CLI and the LSP read the env
+separately; an exact stem match drops Bun's `--no-install` for `bun-canary` or a
+symlink; Deno may fetch through a `deno.json` (a probe confirmed it does);
+keeping the runtime tests out of `preflight` conflicts with the project rules;
+the shared error text named a CLI flag; the LSP runtime option was
+underspecified. Minor: `bunfig.toml` and `.env`, versions, test gating and one
+function per runtime, stack format independent assertions, stale Node only
+docs, derives and `.cmd` shims, a wasm check that cannot trip.
+
+## Resolution
+
+Status: resolved, all fixes accepted (auto accept) and applied as round 2: an
+`Option<JsRuntime>` flag and one `resolve_runtime` in the host crate with a
+written disagreement rule; `detect` canonicalizes and matches stem prefixes;
+Deno runs `eval --no-config --no-npm --no-remote`, with a regression test;
+`plugin-runtimes` joins `preflight` as a hard requirement with install hints;
+neutral error text with per front end hints; the LSP option cut (the env var
+covers it); minors written into the plan.

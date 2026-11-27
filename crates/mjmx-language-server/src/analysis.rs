@@ -13,6 +13,8 @@ use mjmx_ast::{Document, Element, Node};
 use mjmx_diagnostics::Severity;
 use mjmx_formatter::FormatOptions;
 use mjmx_linter::rules;
+use mjmx_parser::{ParseOptions, ParserReturn};
+use mjmx_plugin_host::PluginTags;
 use mjmx_syntax::MjmlTag;
 use tower_lsp::lsp_types::{
     CompletionItem, CompletionItemKind, CompletionTextEdit, Diagnostic,
@@ -68,20 +70,45 @@ const ALL_TAGS: &[MjmlTag] = &[
 // Diagnostics
 // ---------------------------------------------------------------------------
 
-/// Parse and lint `source`, returning LSP diagnostics.
+/// Parse `source`, treating `plugins`' ending tags' bodies as raw content.
+fn parse<'a>(
+    source: &'a str,
+    allocator: &'a Allocator,
+    plugins: Option<&PluginTags>,
+) -> ParserReturn<'a> {
+    let ending = plugins.map(PluginTags::ending).unwrap_or_default();
+    let options = ParseOptions {
+        extra_ending: &ending,
+    };
+    mjmx_parser::parse_with(source, allocator, &options)
+}
+
+/// Parse and lint `source`, returning LSP diagnostics. With `plugins`, their tags
+/// are known components and their ending bodies raw.
 ///
 /// Parser errors come first (they describe the syntax that made the tree partial),
 /// then the linter's structural findings over whatever tree was recovered.
 #[must_use]
-pub fn diagnostics(source: &str, index: &LineIndex, uri: &Url) -> Vec<Diagnostic> {
+pub fn diagnostics(
+    source: &str,
+    index: &LineIndex,
+    uri: &Url,
+    plugins: Option<&PluginTags>,
+) -> Vec<Diagnostic> {
     let allocator = Allocator::default();
-    let parsed = mjmx_parser::parse(source, &allocator);
+    let parsed = parse(source, &allocator, plugins);
     let mut out: Vec<Diagnostic> = parsed
         .errors
         .iter()
         .map(|diagnostic| convert_diagnostic(diagnostic, index, uri))
         .collect();
-    for diagnostic in mjmx_linter::lint(&parsed.document) {
+    let findings = match plugins {
+        None => mjmx_linter::lint(&parsed.document),
+        Some(tags) => {
+            mjmx_linter::lint_with_plugins(&parsed.document, &tags.body_set(), &tags.head_set())
+        }
+    };
+    for diagnostic in findings {
         out.push(convert_diagnostic(&diagnostic, index, uri));
     }
     out
@@ -344,11 +371,11 @@ fn word_end(source: &str, offset: usize) -> usize {
 // Document symbols
 // ---------------------------------------------------------------------------
 
-/// The nested element outline of `source`.
+/// The nested element outline of `source`; a plugin ending tag has no children.
 #[must_use]
-pub fn document_symbols(index: &LineIndex) -> Vec<DocumentSymbol> {
+pub fn document_symbols(index: &LineIndex, plugins: Option<&PluginTags>) -> Vec<DocumentSymbol> {
     let allocator = Allocator::default();
-    let parsed = mjmx_parser::parse(index.text(), &allocator);
+    let parsed = parse(index.text(), &allocator, plugins);
     symbols_of(&parsed.document, index)
 }
 
@@ -428,10 +455,14 @@ fn symbol_detail(element: &Element<'_>) -> Option<String> {
 /// parsing produced hard errors — reformatting a document the parser only partially
 /// recovered could drop text the user is still typing.
 #[must_use]
-pub fn formatting(index: &LineIndex, options: &FormatOptions) -> Option<Vec<TextEdit>> {
+pub fn formatting(
+    index: &LineIndex,
+    options: &FormatOptions,
+    plugins: Option<&PluginTags>,
+) -> Option<Vec<TextEdit>> {
     let source = index.text();
     let allocator = Allocator::default();
-    let parsed = mjmx_parser::parse(source, &allocator);
+    let parsed = parse(source, &allocator, plugins);
     if parsed.panicked
         || parsed
             .errors
@@ -440,7 +471,8 @@ pub fn formatting(index: &LineIndex, options: &FormatOptions) -> Option<Vec<Text
     {
         return None;
     }
-    let formatted = mjmx_formatter::format(&parsed.document, options);
+    let ending = plugins.map(PluginTags::ending).unwrap_or_default();
+    let formatted = mjmx_formatter::format_with(&parsed.document, options, &ending);
     if formatted == source {
         return None;
     }
@@ -471,7 +503,7 @@ mod tests {
     fn a_disallowed_child_is_reported_as_an_error_on_the_child() {
         let source = "<mjml>\n  <mj-body>\n    <mj-text>hi</mj-text>\n  </mj-body>\n</mjml>\n";
         let index = LineIndex::new(source);
-        let diagnostics = diagnostics(source, &index, &uri());
+        let diagnostics = diagnostics(source, &index, &uri(), None);
         assert_eq!(diagnostics.len(), 1, "{diagnostics:#?}");
         let diagnostic = &diagnostics[0];
         assert_eq!(diagnostic.severity, Some(DiagnosticSeverity::ERROR));
@@ -486,14 +518,14 @@ mod tests {
     fn a_clean_document_produces_no_diagnostics() {
         let source = "<mjml><mj-body><mj-section><mj-column><mj-text>hi</mj-text></mj-column></mj-section></mj-body></mjml>";
         let index = LineIndex::new(source);
-        assert!(diagnostics(source, &index, &uri()).is_empty());
+        assert!(diagnostics(source, &index, &uri(), None).is_empty());
     }
 
     #[test]
     fn diagnostic_ranges_are_utf16_correct_on_multibyte_lines() {
         let source = "<mjml>\n  <mj-body>café<mj-text>hi</mj-text></mj-body>\n</mjml>\n";
         let index = LineIndex::new(source);
-        let diagnostics = diagnostics(source, &index, &uri());
+        let diagnostics = diagnostics(source, &index, &uri(), None);
         assert_eq!(diagnostics.len(), 1, "{diagnostics:#?}");
         // `  <mj-body>café` is 15 UTF-16 units even though it is 16 bytes.
         assert_eq!(diagnostics[0].range.start.line, 1);
@@ -504,7 +536,7 @@ mod tests {
     fn parser_errors_and_lint_findings_are_both_published() {
         let source = "<mjml><mj-body><mj-section></mjml>";
         let index = LineIndex::new(source);
-        let diagnostics = diagnostics(source, &index, &uri());
+        let diagnostics = diagnostics(source, &index, &uri(), None);
         assert!(
             diagnostics
                 .iter()
@@ -734,7 +766,7 @@ mod tests {
     fn document_symbols_mirror_the_element_tree() {
         let source = "<mjml>\n  <mj-head>\n    <mj-title>Hi</mj-title>\n  </mj-head>\n  <mj-body>\n    <mj-section>\n      <mj-column>\n        <mj-image src=\"a.png\" />\n      </mj-column>\n    </mj-section>\n  </mj-body>\n</mjml>\n";
         let index = LineIndex::new(source);
-        let symbols = document_symbols(&index);
+        let symbols = document_symbols(&index, None);
 
         assert_eq!(symbols.len(), 1);
         let root = &symbols[0];
@@ -766,7 +798,7 @@ mod tests {
     #[test]
     fn document_symbols_of_an_empty_document_are_empty() {
         let index = LineIndex::new("");
-        assert!(document_symbols(&index).is_empty());
+        assert!(document_symbols(&index, None).is_empty());
     }
 
     // -- formatting ---------------------------------------------------------
@@ -775,7 +807,7 @@ mod tests {
     fn formatting_returns_a_full_document_edit() {
         let source = "<mjml><mj-body><mj-section><mj-column><mj-text>hi</mj-text></mj-column></mj-section></mj-body></mjml>";
         let index = LineIndex::new(source);
-        let edits = formatting(&index, &FormatOptions::default()).expect("an edit");
+        let edits = formatting(&index, &FormatOptions::default(), None).expect("an edit");
         assert_eq!(edits.len(), 1);
         assert_eq!(edits[0].range, index.full_range());
         assert_eq!(
@@ -789,14 +821,14 @@ mod tests {
         // The formatter self-closes empty elements, so this *is* its own output.
         let source = "<mjml>\n  <mj-body />\n</mjml>\n";
         let index = LineIndex::new(source);
-        assert!(formatting(&index, &FormatOptions::default()).is_none());
+        assert!(formatting(&index, &FormatOptions::default(), None).is_none());
     }
 
     #[test]
     fn formatting_honours_the_indent_width() {
         let source = "<mjml><mj-body></mj-body></mjml>";
         let index = LineIndex::new(source);
-        let edits = formatting(&index, &FormatOptions { indent_width: 4 }).expect("an edit");
+        let edits = formatting(&index, &FormatOptions { indent_width: 4 }, None).expect("an edit");
         assert!(edits[0].new_text.contains("\n    <mj-body"));
     }
 
@@ -804,6 +836,85 @@ mod tests {
     fn a_document_with_syntax_errors_is_not_reformatted() {
         let source = "<mjml><mj-body></mjml>";
         let index = LineIndex::new(source);
-        assert!(formatting(&index, &FormatOptions::default()).is_none());
+        assert!(formatting(&index, &FormatOptions::default(), None).is_none());
+    }
+
+    // -- plugins -------------------------------------------------------------
+
+    fn frag_tags() -> PluginTags {
+        PluginTags {
+            body: vec!["mj-frag-text".into()],
+            head: vec!["mj-head-thing".into()],
+            ending: vec!["mj-frag-text".into()],
+        }
+    }
+
+    const PLUGIN_DOC: &str = "<mjml>\n  <mj-head>\n    <mj-head-thing />\n  </mj-head>\n  <mj-body>\n    <mj-section>\n      <mj-column>\n        <mj-frag-text><mj-text>x</mj-text></mj-frag-text>\n      </mj-column>\n    </mj-section>\n  </mj-body>\n</mjml>\n";
+
+    fn plugin_symbol(plugins: Option<&PluginTags>) -> DocumentSymbol {
+        let index = LineIndex::new(PLUGIN_DOC);
+        let mut node = document_symbols(&index, plugins).remove(0);
+        for _ in 0..4 {
+            node = node.children.expect("children").pop().expect("last child");
+        }
+        node
+    }
+
+    #[test]
+    fn plugin_tags_lint_clean_only_with_their_tags() {
+        let index = LineIndex::new(PLUGIN_DOC);
+        let tags = frag_tags();
+        let clean = diagnostics(PLUGIN_DOC, &index, &uri(), Some(&tags));
+        assert!(clean.is_empty(), "{clean:?}");
+        let without = diagnostics(PLUGIN_DOC, &index, &uri(), None);
+        assert!(
+            without.iter().any(|d| d.message.contains("mj-frag-text")),
+            "{without:?}"
+        );
+    }
+
+    #[test]
+    fn a_head_plugin_in_the_body_is_flagged() {
+        let source = "<mjml><mj-body><mj-head-thing /></mj-body></mjml>";
+        let index = LineIndex::new(source);
+        let found = diagnostics(source, &index, &uri(), Some(&frag_tags()));
+        assert!(
+            found.iter().any(|d| d.message.contains("mj-head-thing")),
+            "{found:?}"
+        );
+    }
+
+    #[test]
+    fn a_plugin_ending_body_has_no_symbols() {
+        let with = plugin_symbol(Some(&frag_tags()));
+        assert_eq!(with.name, "mj-frag-text");
+        assert!(with.children.is_none(), "{with:?}");
+        let without = plugin_symbol(None);
+        assert_eq!(without.name, "mj-frag-text");
+        assert_eq!(
+            without.children.expect("parsed as elements")[0].name,
+            "mj-text"
+        );
+    }
+
+    #[test]
+    fn formatting_keeps_a_plugin_ending_body() {
+        let source = "<mjml><mj-body><mj-section><mj-column><mj-frag-text><mj-text>x</mj-text></mj-frag-text></mj-column></mj-section></mj-body></mjml>";
+        let index = LineIndex::new(source);
+        let edits =
+            formatting(&index, &FormatOptions::default(), Some(&frag_tags())).expect("an edit");
+        assert!(
+            edits[0]
+                .new_text
+                .contains("<mj-frag-text><mj-text>x</mj-text></mj-frag-text>"),
+            "{}",
+            edits[0].new_text
+        );
+        let plain = formatting(&index, &FormatOptions::default(), None).expect("an edit");
+        assert!(
+            !plain[0].new_text.contains("<mj-frag-text><mj-text>"),
+            "{}",
+            plain[0].new_text
+        );
     }
 }

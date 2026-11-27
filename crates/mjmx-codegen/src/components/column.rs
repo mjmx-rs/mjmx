@@ -3,7 +3,7 @@
 use mjmx_ast::Element;
 
 use crate::components::css_class::{append_css_class, css_class};
-use crate::context::{MjmlCompat, RenderContext};
+use crate::context::{MjmlCompat, ParentKind, RenderContext};
 use crate::render::{
     Render, RenderResult, STYLE_CAPACITY, is_raw_element, push_decl, render_children,
     render_element,
@@ -21,6 +21,10 @@ pub enum ColumnWidth {
     Pct(f64),
     /// An absolute pixel width.
     Px(f64),
+    /// No `width` and no sibling count: a column mjml renders with no `props`, at the
+    /// top of a plugin's `renderMJML` fragment. mjml computes `${100 / undefined}%`,
+    /// and `widthParser("NaN%")` gives `parsedWidth: NaN, unit: "NaN%"`.
+    Absent,
 }
 
 impl ColumnWidth {
@@ -34,11 +38,19 @@ impl ColumnWidth {
         }
     }
 
+    /// mjml's `getParsedWidth` for a column with no `props`: the explicit `width`, or
+    /// [`Self::Absent`] when it is unset.
+    #[must_use]
+    pub fn without_props(raw: Option<&str>) -> Self {
+        raw.and_then(parse_width).unwrap_or(Self::Absent)
+    }
+
     /// The numeric part, as mjml's `parsedWidth`.
     #[must_use]
     pub fn value(self) -> f64 {
         match self {
             Self::Pct(v) | Self::Px(v) => v,
+            Self::Absent => f64::NAN,
         }
     }
 
@@ -48,6 +60,7 @@ impl ColumnWidth {
         match self {
             Self::Pct(_) => "%",
             Self::Px(_) => "px",
+            Self::Absent => "NaN%",
         }
     }
 
@@ -58,7 +71,8 @@ impl ColumnWidth {
         let n = num(self.value()).replace('.', "-");
         match self {
             Self::Pct(_) => format!("mj-column-per-{n}"),
-            Self::Px(_) => format!("mj-column-px-{n}"),
+            // mjml's class uses `px` for every unit but `%`.
+            Self::Px(_) | Self::Absent => format!("mj-column-px-{n}"),
         }
     }
 
@@ -82,6 +96,7 @@ impl ColumnWidth {
         match self {
             Self::Pct(v) => container * v / 100.0,
             Self::Px(v) => v,
+            Self::Absent => f64::NAN,
         }
     }
 
@@ -288,12 +303,14 @@ impl<'a> Column<'a> {
                 ColumnWidth::Px(v) => {
                     format!("{}%", num(normalize_unit(v / container.trunc() * 100.0)))
                 }
+                ColumnWidth::Absent => "100%".to_string(),
             };
         }
         match (self.raw_width, self.width) {
             (None, _) => format!("{}%", 100 / self.siblings.max(1)),
             (Some(raw), ColumnWidth::Pct(_)) => raw.to_string(),
             (Some(_), ColumnWidth::Px(v)) => format!("{}%", num(v / container.trunc() * 100.0)),
+            (Some(_), ColumnWidth::Absent) => "100%".to_string(),
         }
     }
 
@@ -695,17 +712,23 @@ impl<'a> Render<'a> for Column<'a> {
             buf.push_str(&inner_style);
             buf.push_str("\" width=\"100%\">");
             buf.push_str("<tbody>");
-            render_children(self.element, ctx, buf, |child, ctx, buf| {
-                // mjml's `renderChildren`: a raw element (mj-raw) renders directly into
-                // the tbody; every other child is wrapped in its own row.
-                if is_raw_element(child) {
-                    return render_element(child, ctx, buf);
-                }
-                buf.push_str("<tr>");
-                render_element(child, ctx, buf)?;
-                buf.push_str("</tr>");
-                Ok(())
-            })?;
+            render_children(
+                self.element,
+                ParentKind::Cell,
+                ctx,
+                buf,
+                |child, ctx, buf| {
+                    // mjml's `renderChildren`: a raw element (mj-raw) renders directly into
+                    // the tbody; every other child is wrapped in its own row.
+                    if is_raw_element(child) {
+                        return render_element(child, ctx, buf);
+                    }
+                    buf.push_str("<tr>");
+                    render_element(child, ctx, buf)?;
+                    buf.push_str("</tr>");
+                    Ok(())
+                },
+            )?;
             buf.push_str("</tbody></table></td></tr></tbody></table></div>");
         } else {
             // No gutter: the box styles sit directly on the single content table.
@@ -713,17 +736,23 @@ impl<'a> Render<'a> for Column<'a> {
             buf.push_str(&box_style);
             buf.push_str("\" width=\"100%\">");
             buf.push_str("<tbody>");
-            render_children(self.element, ctx, buf, |child, ctx, buf| {
-                // mjml's `renderChildren`: a raw element (mj-raw) renders directly into
-                // the tbody; every other child is wrapped in its own row.
-                if is_raw_element(child) {
-                    return render_element(child, ctx, buf);
-                }
-                buf.push_str("<tr>");
-                render_element(child, ctx, buf)?;
-                buf.push_str("</tr>");
-                Ok(())
-            })?;
+            render_children(
+                self.element,
+                ParentKind::Cell,
+                ctx,
+                buf,
+                |child, ctx, buf| {
+                    // mjml's `renderChildren`: a raw element (mj-raw) renders directly into
+                    // the tbody; every other child is wrapped in its own row.
+                    if is_raw_element(child) {
+                        return render_element(child, ctx, buf);
+                    }
+                    buf.push_str("<tr>");
+                    render_element(child, ctx, buf)?;
+                    buf.push_str("</tr>");
+                    Ok(())
+                },
+            )?;
             buf.push_str("</tbody></table></div>");
         }
         ctx.container_width = saved;

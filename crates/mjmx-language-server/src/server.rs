@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::sync::RwLock;
 
 use mjmx_formatter::FormatOptions;
+use mjmx_plugin_host::PluginTags;
 use tower_lsp::jsonrpc::Result;
 use tower_lsp::lsp_types::{
     CompletionOptions, CompletionParams, CompletionResponse, DidChangeTextDocumentParams,
@@ -21,6 +22,7 @@ use tower_lsp::{Client, LanguageServer};
 
 use crate::analysis;
 use crate::line_index::LineIndex;
+use crate::plugins;
 
 /// Apply one LSP content change to `text`.
 ///
@@ -60,6 +62,10 @@ pub struct Backend {
     client: Client,
     /// Open documents, each held as a prebuilt [`LineIndex`] over its text.
     documents: RwLock<HashMap<Url, LineIndex>>,
+    /// The workspace config's plugin tags, read at `initialize`.
+    plugins: RwLock<Option<PluginTags>>,
+    /// Why the plugin tags could not be read, logged once the client is ready.
+    plugin_warning: RwLock<Option<String>>,
 }
 
 impl Backend {
@@ -69,6 +75,36 @@ impl Backend {
         Self {
             client,
             documents: RwLock::new(HashMap::new()),
+            plugins: RwLock::new(None),
+            plugin_warning: RwLock::new(None),
+        }
+    }
+
+    /// A copy of the plugin tags, so no lock guard is held across an `.await`.
+    fn plugins(&self) -> Option<PluginTags> {
+        self.plugins.read().ok()?.clone()
+    }
+
+    /// Read the config's plugin tags on a blocking thread (the host waits on Node),
+    /// keeping a failure to log from `initialized`.
+    async fn load_plugins(&self, params: &InitializeParams) {
+        let Some(config) = plugins::config_path(params) else {
+            return;
+        };
+        let loaded = tokio::task::spawn_blocking(move || plugins::load(&config)).await;
+        let (tags, warning) = match loaded {
+            Ok(Ok(tags)) => (tags, None),
+            Ok(Err(warning)) => (None, Some(warning)),
+            Err(_) => (
+                None,
+                Some("plugin host: loading the config panicked".to_string()),
+            ),
+        };
+        if let Ok(mut slot) = self.plugins.write() {
+            *slot = tags;
+        }
+        if let Ok(mut slot) = self.plugin_warning.write() {
+            *slot = warning.map(|warning| format!("{warning}; running without plugins"));
         }
     }
 
@@ -87,7 +123,8 @@ impl Backend {
         if let Ok(mut documents) = self.documents.write() {
             documents.insert(uri.clone(), index.clone());
         }
-        let diagnostics = analysis::diagnostics(index.text(), &index, &uri);
+        let plugins = self.plugins();
+        let diagnostics = analysis::diagnostics(index.text(), &index, &uri, plugins.as_ref());
         self.client
             .publish_diagnostics(uri, diagnostics, version)
             .await;
@@ -96,7 +133,8 @@ impl Backend {
 
 #[tower_lsp::async_trait]
 impl LanguageServer for Backend {
-    async fn initialize(&self, _params: InitializeParams) -> Result<InitializeResult> {
+    async fn initialize(&self, params: InitializeParams) -> Result<InitializeResult> {
+        self.load_plugins(&params).await;
         Ok(InitializeResult {
             capabilities: ServerCapabilities {
                 text_document_sync: Some(TextDocumentSyncCapability::Kind(
@@ -121,6 +159,14 @@ impl LanguageServer for Backend {
     }
 
     async fn initialized(&self, _params: InitializedParams) {
+        let warning = self
+            .plugin_warning
+            .write()
+            .ok()
+            .and_then(|mut slot| slot.take());
+        if let Some(warning) = warning {
+            self.client.log_message(MessageType::WARNING, warning).await;
+        }
         self.client
             .log_message(MessageType::INFO, "mjmx-language-server ready")
             .await;
@@ -200,7 +246,11 @@ impl LanguageServer for Backend {
         let options = FormatOptions {
             indent_width: params.options.tab_size as usize,
         };
-        Ok(analysis::formatting(&index, &options))
+        Ok(analysis::formatting(
+            &index,
+            &options,
+            self.plugins().as_ref(),
+        ))
     }
 
     async fn document_symbol(
@@ -211,7 +261,7 @@ impl LanguageServer for Backend {
             return Ok(None);
         };
         Ok(Some(DocumentSymbolResponse::Nested(
-            analysis::document_symbols(&index),
+            analysis::document_symbols(&index, self.plugins().as_ref()),
         )))
     }
 }

@@ -44,6 +44,8 @@ pub struct Parser<'a> {
     pub panicked: bool,
     /// Names of the elements currently open, outermost first.
     open_tags: std::vec::Vec<&'a str>,
+    /// Extra raw tags whose body is captured verbatim, like a builtin ending tag.
+    extra_ending: std::vec::Vec<String>,
 }
 
 impl<'a> Parser<'a> {
@@ -58,7 +60,19 @@ impl<'a> Parser<'a> {
             errors: std::vec::Vec::new(),
             panicked: false,
             open_tags: std::vec::Vec::new(),
+            extra_ending: std::vec::Vec::new(),
         }
+    }
+
+    /// Treat `tags` as ending tags too: their body is kept as one verbatim text node.
+    ///
+    /// A plugin registered through `.mjmlconfig` declares `endingTag` at runtime, so
+    /// the set cannot live in the static [`MjmlTag`] table. Copied, so the parser keeps
+    /// its single arena lifetime.
+    #[must_use]
+    pub fn with_extra_ending(mut self, tags: &[&str]) -> Self {
+        self.extra_ending = tags.iter().map(|tag| (*tag).to_string()).collect();
+        self
     }
 
     // ---- cursor helpers -------------------------------------------------
@@ -280,7 +294,7 @@ impl<'a> Parser<'a> {
 
         // Raw-content ("ending") elements: capture the body verbatim as one Text node
         // rather than parsing MJML children.
-        if tag.is_ending_tag() {
+        if tag.is_ending_tag() || self.extra_ending.iter().any(|t| t == raw_tag) {
             return self.parse_raw_element(tag, raw_tag, attributes, start);
         }
 

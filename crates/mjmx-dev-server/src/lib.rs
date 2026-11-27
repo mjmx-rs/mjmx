@@ -3,14 +3,17 @@
 //! [`serve`] (async) renders the file, serves a browser preview, watches the file
 //! and its directory for changes, and hot-reloads the browser over a WebSocket on
 //! every save. [`run`] is the synchronous front door: it builds a tokio runtime and
-//! blocks on [`serve`], so callers (the CLI) need no tokio of their own. This is the
-//! only crate in the workspace that depends on tokio — async stays isolated here.
+//! blocks on [`serve`], so callers (the CLI) need no tokio of their own.
 //!
 //! Wiring: a [`tokio::sync::broadcast`] channel connects a [`notify`]-based file
 //! [`watcher`] to every open WebSocket. On a debounced change the watcher publishes
 //! one notification; each `/livereload` socket forwards it as a `reload` frame; the
 //! browser reloads the `/preview` iframe. `/preview` renders per request via
 //! [`mjmx::render_file`], so includes resolve and every reload reflects disk.
+//!
+//! With a plugin config, one [`HostSlot`] lives for the session, shared by the watcher
+//! and `/preview` behind a mutex (renders are serialized); `/preview` renders on a
+//! blocking thread, since a plugin render waits on Node.
 
 mod page;
 mod routes;
@@ -18,9 +21,10 @@ mod watcher;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use mjmx::RenderOptions;
+use mjmx_plugin_host::{HostConfig, HostSlot};
 use tokio::sync::broadcast;
 
 pub use page::{error_page, render_preview};
@@ -33,6 +37,8 @@ pub struct DevOptions {
     pub open: bool,
     /// Render options applied to every preview (breakpoint, minify/beautify).
     pub render: RenderOptions,
+    /// The plugin config (its path canonical, so file events match it), if any.
+    pub plugins: Option<HostConfig>,
 }
 
 impl Default for DevOptions {
@@ -41,6 +47,7 @@ impl Default for DevOptions {
             port: 3000,
             open: false,
             render: RenderOptions::default(),
+            plugins: None,
         }
     }
 }
@@ -73,15 +80,24 @@ pub fn run(path: PathBuf, options: DevOptions) -> Result<(), Error> {
 ///
 /// Returns an error if the socket cannot be bound or the server encounters a fatal
 /// I/O error while running.
-pub async fn serve(path: PathBuf, options: DevOptions) -> Result<(), Error> {
+pub async fn serve(path: PathBuf, mut options: DevOptions) -> Result<(), Error> {
     let (reload_tx, _) = broadcast::channel::<()>(16);
+    let plugins_on = options.plugins.is_some();
+    let host = Arc::new(Mutex::new(HostSlot::new(options.plugins.take())));
 
-    watcher::spawn(path.clone(), options.render.clone(), reload_tx.clone());
+    watcher::spawn(
+        path.clone(),
+        options.render.clone(),
+        reload_tx.clone(),
+        Arc::clone(&host),
+    );
 
     let state = routes::AppState {
         path: Arc::new(path.clone()),
         options: options.render.clone(),
         reload_tx,
+        host,
+        plugins_on,
     };
     let app = routes::router(state);
 

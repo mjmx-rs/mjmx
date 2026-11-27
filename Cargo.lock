@@ -900,7 +900,9 @@ dependencies = [
  "clap",
  "mjmx",
  "mjmx-dev-server",
+ "mjmx-html-compare",
  "mjmx-language-server",
+ "mjmx-plugin-host",
  "notify",
  "serde",
  "serde_json",
@@ -938,6 +940,7 @@ dependencies = [
  "axum",
  "mjmx",
  "mjmx-diagnostics",
+ "mjmx-plugin-host",
  "mjmx-span",
  "notify",
  "serde",
@@ -989,6 +992,7 @@ dependencies = [
  "mjmx-formatter",
  "mjmx-linter",
  "mjmx-parser",
+ "mjmx-plugin-host",
  "mjmx-span",
  "mjmx-syntax",
  "serde_json",
@@ -1036,6 +1040,21 @@ dependencies = [
  "mjmx-diagnostics",
  "mjmx-span",
  "mjmx-syntax",
+]
+
+[[package]]
+name = "mjmx-plugin-host"
+version = "0.1.1"
+dependencies = [
+ "mjmx",
+ "mjmx-codegen",
+ "mjmx-diagnostics",
+ "mjmx-html-compare",
+ "mjmx-semantic",
+ "mjmx-span",
+ "mjmx-syntax",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

@@ -1,0 +1,22 @@
+<mjml><mj-body>
+  <django-block name="content">
+    <mj-section><mj-column>
+      <django-trans>Hello</django-trans>
+      <django-block-trans color="#333333">Welcome {{ user.name }}</django-block-trans>
+      <django-trans-button href="https://x.test">Go</django-trans-button>
+      <django-include template="footer.html" />
+    </mj-column></mj-section>
+  </django-block>
+  <django-if condition="user.is_staff">
+    <mj-section><mj-column><mj-text>Staff only</mj-text></mj-column></mj-section>
+  </django-if>
+  <mj-section>
+    <django-block name="cols">
+      <mj-column><mj-text>A</mj-text></mj-column>
+      <mj-column><mj-text>B</mj-text></mj-column>
+    </django-block>
+    <mj-raw><p>raw</p></mj-raw>
+    <!-- between -->
+    <mj-column><mj-text>C</mj-text></mj-column>
+  </mj-section>
+</mj-body></mjml>

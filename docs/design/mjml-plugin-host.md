@@ -182,6 +182,16 @@ Container changes in milestone 1, for plugin nodes only (builtins, `mj-raw`,
 
 ## Codegen host interface
 
+Milestone 2 builds leaf plugins on the existing `ComponentLookup` /
+`CustomComponent` / `ComponentCx` path instead (`mjml-plugin-host-m2.md`), with no
+`plugins` feature. Milestone 3 (`mjml-plugin-host-m3.md`) builds the reentrant
+`renderNode { id }` path on it too: `ComponentCx::child_nodes` and
+`render_node`, with the host session locked only around I/O. Milestone 4
+(`mjml-plugin-host-m4.md`) adds `render_mjml` for fragments, parsed into the
+document's arena. None of them needs `HostBridge` or the `plugins` feature, and
+"Fragments mid render" below is superseded: fragment diagnostics are moved
+whole onto the plugin's element, so `base_offset` and `host_stack` are dropped.
+
 Codegen cannot depend on the host crate, so it owns the trait. Everything in
 this section is behind codegen's `plugins` feature.
 
@@ -406,7 +416,7 @@ type MjNode = {
   attributes: Record<string, string>  // applyAttributes output, mj-class removed
   globalAttributes: Record<string, string>  // the mj-all row
   rawAttrs: Record<string, string>    // inline attributes, mj-class removed
-  content: string                     // ending tag body verbatim, else ""
+  content: string                     // trimmed ending tag body, else trimmed text runs (milestone 5a)
   children: MjNode[]
 }
 type Ctx = { containerWidth: string; gutter?: string; direction?: "ltr" | "rtl" }
@@ -564,12 +574,13 @@ for such documents, listed in `docs/plugins.md`.
 ### Runtime start
 
 - The runtime binary is `node`, `bun` or `deno` from `--js-runtime`, looked up
-  on `PATH`; `MJMX_JS_RUNTIME=<path>` overrides the lookup.
-- The embedded script is written to the OS temp directory as
-  `mjmx-host-<crate version>.mjs`, through a temporary name renamed into place,
-  so concurrent runs never read a partial file. It runs as `node <script> <config>
-  <opts>`, `bun <script> <config> <opts>`, or `deno run --allow-read
-  --allow-env --allow-sys --node-modules-dir=auto <script> <config> <opts>`.
+  on `PATH`; `MJMX_JS_RUNTIME=<path>` overrides the lookup (rules in
+  `mjml-plugin-host-m9.md`).
+- Superseded: the script is never written to a file (milestone 1 dropped the
+  temp file for the planted file risk). It goes in as an argument: `node
+  --input-type=module --eval <script> <config> <opts>`, `bun --no-install
+  --input-type=module --eval …`, or `deno eval --no-config --no-npm --no-remote
+  …` (milestone 9).
 - Rust starts the host whenever a config file exists. When `hello` reports
   `packageCount` 0 and `preprocessorCount` 0, Rust sends `shutdown` and renders
   without a host. No runtime on `PATH` is a startup error naming the runtime and
@@ -696,36 +707,46 @@ Each milestone builds and ships alone; later message fields are stubbed.
 
 0. Cell mode and `render_bare`; see `mjml-plugin-host-m0.md`.
 1. Component head style order; see `mjml-plugin-host-m1.md`.
-2. `ChildPos`, `ParentKind`, `section_gutter`, `container_width_exact`,
-   `mj_class_stack`; container changes for plugin nodes; `parse_with`;
-   `classes_default` and `split_attributes` (parser and semantic tests).
-   `mjmx-plugin-host` with process, protocol, `hello`, `render` for leaf
-   plugins; the `plugins` feature, `HostBridge` and the host arm; wrappers from
-   the reply; `PluginArgs`; fixtures, generator and harness; `docs/plugins.md`;
-   docs reversal. `render` sends `$id: -1` and a full snapshot; `HeadOut` is
-   accepted but only `headStyle` is merged, into `styles` through `add_style`.
-   Verify: `mjml-msobutton` golden;
-   protocol and host start tests; wasm size unchanged.
-3. `host_nodes`, proxies, `renderNode { id }`. Verify: fidelity point 7.
-4. Allocator threading, `base_offset` and the fragment path; `renderNode {
-   mjml }`. Verify: `mjml-chart`, `mjml-chartjs`, `mjml-qr-code`,
-   `mjml-signoff`, `mjml-bullet-list` goldens; fragment tests.
-5. Plugin containers: the `renderChildren` `attributes` merge through
-   `renderNode { mjml }`, and subclassed builtins resolved from `mjml-core`'s
-   `components`. Verify: `mjml-marketo`, `mjml-cm`, `mjml-mailchimp`,
-   `mjml-svelte`, `mjml-django-extensions` goldens.
-6. Full `HeadOut`; the keyed `head_styles` map; the `head` request, handlers,
-   `HeadOverrides`; snapshot
-   accessors; plugin head names in `build_with_fonts`. Verify:
-   `mjml-image-hover`, `@ividence/mjml`, `mjml-bar-chart` goldens; fidelity
-   point 1.
-7. Preprocessors in the umbrella and the transformer. Verify:
-   `@checkthiscloud/mjml-i18n` golden; fidelity point 6.
-8. `LintPlugins` and the type grammar; LSP, `fmt`, `watch`, `dev` wiring and
-   restart. Verify: strict lint passes on every corpus fixture; goldens switch
-   to strict; linter and surface tests.
+2. Leaf plugins render; see `mjml-plugin-host-m2.md` (built on the Tier 1
+   `ComponentLookup` path rather than a codegen `HostBridge`).
+3. Plugin containers render builtin children; see `mjml-plugin-host-m3.md`
+   (`ParentKind`, `host_nodes`, proxies, `renderNode { id }`). Verify:
+   `mjml-marketo` golden, fidelity point 7.
+4. `renderMJML` fragments; see `mjml-plugin-host-m4.md`. Verify: `mjml-chart`,
+   `mjml-chartjs`, `mjml-qr-code`, `mjml-signoff` goldens; fragment tests.
+5. Split in two.
+   - 5a: columns at the top of a fragment, rendered with mjml's absent props;
+     the `content` and boolean attribute fixes; nested class exports; see
+     `mjml-plugin-host-m5a.md`. Verify: `mjml-bullet-list`,
+     `mjml-django-extensions`, `mjml-cm` goldens.
+   - 5b: plugins under `mj-section`, `mj-group` and `mj-wrapper`, with the
+     parent's cell written by the host; columns and groups directly under a
+     plugin with `ChildPos` props; see `mjml-plugin-host-m5b.md`. Verify:
+     `mjml-mailchimp` golden and the django layout case. Not planned until a
+     package needs them: changed children, raw element plugins, a gutter
+     through a plugin, `container_width_exact`, `mj_class_stack`,
+     `classes_default`. `mjml-svelte` is dropped (not a `.mjmlconfig`
+     package).
+6. Head plugins, the `mj-class` map and plugin media queries; see
+   `mjml-plugin-host-m6.md`. Verify: `mjml-image-hover`, `@ividence/mjml`,
+   `mjml-bar-chart` goldens. Not needed by the corpus, so not built: `writes`
+   and `HeadOverrides`, the keyed `head_styles` map, snapshot accessors, plugin
+   head names in `build_with_fonts`, and `django-block` inside `mj-head`.
+7. Preprocessors in the umbrella and the transformer; see
+   `mjml-plugin-host-m7.md`. Verify: `@checkthiscloud/mjml-i18n` golden and
+   the `_host/preprocess` golden (a preprocessed partial, a raw css include);
+   fidelity point 6. Deferred: `--use-mjmlconfig-options` and the config's
+   `options` block.
+8. Split in two.
+   - 8a: plugins in `--watch` (host restart), `--allow-http-includes`, `lint`
+     and `fmt`; the corpus goldens run under strict validation; see
+     `mjml-plugin-host-m8a.md`.
+   - 8b: `mjmx dev` (a shared `HostSlot`) and `mjmx lsp` (a tag snapshot
+     at `initialize`); see `mjml-plugin-host-m8b.md`.
+   Not planned: the plugin attribute type grammar and `dependencies` checks
+   (the builtin linter checks neither attribute types nor unknown attributes).
 9. Bun and Deno. Verify: the corpus suite passes under `--js-runtime bun` and
-   `--js-runtime deno`.
+   `--js-runtime deno`; see `mjml-plugin-host-m9.md`.
 
 ## Out of scope
 

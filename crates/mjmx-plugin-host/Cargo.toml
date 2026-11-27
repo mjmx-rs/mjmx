@@ -1,0 +1,25 @@
+[package]
+name = "mjmx-plugin-host"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+description = "Runs mjml plugin components from .mjmlconfig in a Node process for mjmx."
+
+[dependencies]
+mjmx-codegen = { workspace = true, features = ["plugins"] }
+mjmx-semantic.workspace = true
+mjmx-syntax.workspace = true
+mjmx-diagnostics.workspace = true
+mjmx-span.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+mjmx = { workspace = true, features = ["plugins"] }
+mjmx-html-compare.workspace = true
+
+[lints]
+workspace = true

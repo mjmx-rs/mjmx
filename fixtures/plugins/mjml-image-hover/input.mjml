@@ -1,0 +1,7 @@
+<mjml><mj-body>
+  <mj-section><mj-column>
+    <mj-image-hover hover-name="first" src="https://x.test/a.png" hover-src="https://x.test/a-hover.png" />
+  </mj-column><mj-column>
+    <mj-image-hover hover-name="second" src="https://x.test/b.png" hover-src="https://x.test/b-hover.png" href="https://x.test" />
+  </mj-column></mj-section>
+</mj-body></mjml>

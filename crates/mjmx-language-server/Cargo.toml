@@ -19,6 +19,7 @@ mjmx-diagnostics.workspace = true
 mjmx-formatter.workspace = true
 mjmx-linter.workspace = true
 mjmx-parser.workspace = true
+mjmx-plugin-host.workspace = true
 mjmx-span.workspace = true
 mjmx-syntax.workspace = true
 tokio = { workspace = true, features = ["io-std", "io-util"] }

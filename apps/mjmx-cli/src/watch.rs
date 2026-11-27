@@ -24,6 +24,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 use mjmx::{RenderOptions, Severity};
+use mjmx_plugin_host::{HostConfig, HostHandle, HostSlot, Restart};
 use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecursiveMode, Watcher};
 
@@ -61,26 +62,125 @@ pub fn derive_output_path(input: &Path) -> PathBuf {
     PathBuf::from(format!("{stem}.html"))
 }
 
-/// Run the watch loop: build once, then rebuild on every change until Ctrl-C.
-pub fn run(input: &Path, output: OutputTarget, options: &RenderOptions) -> ExitCode {
+/// What a file event means for the session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Change {
+    None,
+    Input,
+    Config,
+}
+
+/// Build once with the slot's host, printing the status, or the start failure (the
+/// build is then skipped; the next change retries).
+fn build(
+    slot: &mut HostSlot,
+    restart: Restart,
+    input: &Path,
+    output: &Path,
+    options: &RenderOptions,
+) {
+    match slot.prepare(restart) {
+        Ok(host) => eprintln!("mjmx: {}", compile(input, output, options, host)),
+        Err(err) => eprintln!("mjmx: {err}"),
+    }
+}
+
+/// Run the watch loop: build once, then rebuild on every change until Ctrl-C. With a
+/// plugin config (its path canonical), the host lives across rebuilds and restarts
+/// when the config changes or the host died.
+pub fn run(
+    input: &Path,
+    output: OutputTarget,
+    options: &RenderOptions,
+    plugins: Option<HostConfig>,
+) -> ExitCode {
+    let (tx, rx) = mpsc::channel();
+    let mut watcher = match notify::recommended_watcher(move |res| {
+        // If the receiver is gone the loop has ended; dropping the event is fine.
+        let _ = tx.send(res);
+    }) {
+        Ok(watcher) => watcher,
+        Err(err) => {
+            eprintln!("mjmx: watch error: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+    // Armed before the first build, so an edit made right after it is never missed.
+    arm_file_watch(&mut watcher, input);
+    // Also watch the parent directory: same-directory `<mj-include>` partials live
+    // there, and atomic saves land as a rename into the directory rather than a
+    // write to the file we are watching.
+    arm_dir(&mut watcher, input);
+    let mut slot = HostSlot::new(plugins);
+    let config_path = slot.config_path().map(Path::to_path_buf);
+    if let Some(config) = &config_path {
+        arm_dir(&mut watcher, config);
+    }
+
     // An initial build so the output file exists before the first edit; the status
     // line makes what happened (and where it landed) explicit.
-    eprintln!("mjmx: {}", compile(input, output.path(), options));
+    build(&mut slot, Restart::Now, input, output.path(), options);
     eprintln!("mjmx: watching {} (Ctrl-C to stop)", input.display());
 
-    if let Err(err) = watch_loop(input, &output, options) {
-        eprintln!("mjmx: watch error: {err}");
-        return ExitCode::FAILURE;
+    let config_path = config_path.as_deref();
+    while let Ok(first) = rx.recv() {
+        let mut change = classify(&first, input, config_path);
+        while let Ok(event) = rx.recv_timeout(DEBOUNCE) {
+            change = change.max_with(classify(&event, input, config_path));
+        }
+        if change == Change::None {
+            continue;
+        }
+
+        // An atomic save replaces the inode, leaving our file watch pointed at a
+        // deleted one; re-arm so direct writes keep being seen.
+        arm_file_watch(&mut watcher, input);
+
+        let restart = if change == Change::Config {
+            Restart::Now
+        } else {
+            Restart::IfNeeded
+        };
+        build(&mut slot, restart, input, output.path(), options);
     }
     ExitCode::SUCCESS
+}
+
+impl Change {
+    /// The stronger of two changes: a config change also rebuilds the input.
+    fn max_with(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Config, _) | (_, Self::Config) => Self::Config,
+            (Self::Input, _) | (_, Self::Input) => Self::Input,
+            _ => Self::None,
+        }
+    }
+}
+
+/// Watch `path`'s directory, ignoring a path with none.
+fn arm_dir(watcher: &mut impl Watcher, path: &Path) {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = watcher.watch(parent, RecursiveMode::NonRecursive);
+        }
+    }
 }
 
 /// Render `input` and write the HTML to `output`, returning a one-line status.
 ///
 /// A failed render prints its diagnostics to stderr and keeps the watcher alive, as
 /// mjml does — an error in one save should not end the session.
-fn compile(input: &Path, output: &Path, options: &RenderOptions) -> String {
-    match mjmx::render_file(input, options) {
+fn compile(
+    input: &Path,
+    output: &Path,
+    options: &RenderOptions,
+    host: Option<&HostHandle>,
+) -> String {
+    let rendered = match host {
+        Some(host) => mjmx::render_file_with_components(input, options, host),
+        None => mjmx::render_file(input, options),
+    };
+    match rendered {
         Ok(html) => match std::fs::write(output, &html) {
             Ok(()) => format!("compiled {} -> {}", input.display(), output.display()),
             Err(err) => format!(
@@ -102,55 +202,42 @@ fn compile(input: &Path, output: &Path, options: &RenderOptions) -> String {
     }
 }
 
-/// The blocking watch loop; returns on watcher setup failure or channel disconnect.
-fn watch_loop(input: &Path, output: &OutputTarget, options: &RenderOptions) -> notify::Result<()> {
-    let (tx, rx) = mpsc::channel();
-    let mut watcher = notify::recommended_watcher(move |res| {
-        // If the receiver is gone the loop has ended; dropping the event is fine.
-        let _ = tx.send(res);
-    })?;
-
-    arm_file_watch(&mut watcher, input);
-    // Also watch the parent directory: same-directory `<mj-include>` partials live
-    // there, and atomic saves land as a rename into the directory rather than a
-    // write to the file we are watching.
-    if let Some(parent) = input.parent() {
-        if !parent.as_os_str().is_empty() {
-            let _ = watcher.watch(parent, RecursiveMode::NonRecursive);
+/// What an event means: the plugin config changed (compared by canonical path, before
+/// the dotfile filter that would drop `.mjmlconfig`), the input or a partial changed,
+/// or nothing to act on.
+fn classify(event: &notify::Result<Event>, input: &Path, config: Option<&Path>) -> Change {
+    let Ok(event) = event else {
+        return Change::None;
+    };
+    if !is_content_kind(event.kind) {
+        return Change::None;
+    }
+    if let Some(config) = config {
+        if event.paths.iter().any(|path| same_file(path, config)) {
+            return Change::Config;
         }
     }
-
-    while let Ok(first) = rx.recv() {
-        let mut candidate = is_change_event(&first, input);
-        while let Ok(event) = rx.recv_timeout(DEBOUNCE) {
-            candidate |= is_change_event(&event, input);
-        }
-        if !candidate {
-            continue;
-        }
-
-        // An atomic save replaces the inode, leaving our file watch pointed at a
-        // deleted one; re-arm so direct writes keep being seen.
-        arm_file_watch(&mut watcher, input);
-
-        eprintln!("mjmx: {}", compile(input, output.path(), options));
+    if event.paths.iter().any(|path| is_watched_path(path, input)) {
+        Change::Input
+    } else {
+        Change::None
     }
+}
 
-    Ok(())
+/// Whether `path` names `canonical`. The file may be gone (a rename), so its directory
+/// is canonicalized and its name compared, which also matches macOS's `/private` paths.
+fn same_file(path: &Path, canonical: &Path) -> bool {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return false;
+    };
+    dir.canonicalize()
+        .is_ok_and(|dir| dir.join(name) == canonical)
 }
 
 /// (Re-)watch the target file, ignoring errors from a stale or absent watch.
 fn arm_file_watch(watcher: &mut impl Watcher, path: &Path) {
     let _ = watcher.unwatch(path);
     let _ = watcher.watch(path, RecursiveMode::NonRecursive);
-}
-
-/// Whether an event is a candidate change: right kind *and* a path we care about.
-fn is_change_event(event: &notify::Result<Event>, target: &Path) -> bool {
-    let Ok(event) = event else {
-        return false;
-    };
-    is_content_kind(event.kind) && event.paths.iter().any(|path| is_watched_path(path, target))
 }
 
 /// Whether an event kind represents a real content mutation.
@@ -260,15 +347,36 @@ mod tests {
         let data = EventKind::Modify(ModifyKind::Data(DataChange::Content));
 
         let hit = Ok(Event::new(data).add_path(target.to_path_buf()));
-        assert!(is_change_event(&hit, target));
+        assert_eq!(classify(&hit, target, None), Change::Input);
 
         // Right kind, but the html output is not a watched path.
         let wrong_path = Ok(Event::new(data).add_path(PathBuf::from("/w/mail.html")));
-        assert!(!is_change_event(&wrong_path, target));
+        assert_eq!(classify(&wrong_path, target, None), Change::None);
 
         // Watched path, but a read is not a content change.
         let wrong_kind =
             Ok(Event::new(EventKind::Access(AccessKind::Read)).add_path(target.to_path_buf()));
-        assert!(!is_change_event(&wrong_kind, target));
+        assert_eq!(classify(&wrong_kind, target, None), Change::None);
+    }
+
+    #[test]
+    fn the_config_dotfile_is_a_config_change() {
+        let dir = std::env::temp_dir().join(format!("mjmx-watch-classify-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        let config = dir.join(".mjmlconfig");
+        std::fs::write(&config, "{}").expect("config");
+        let canonical = config.canonicalize().expect("canonical");
+        let data = EventKind::Modify(ModifyKind::Data(DataChange::Content));
+        let input = dir.join("mail.mjml");
+
+        let event = Ok(Event::new(data).add_path(config.clone()));
+        assert_eq!(classify(&event, &input, Some(&canonical)), Change::Config);
+        // Without a config the dotfile is filtered out, as before.
+        assert_eq!(classify(&event, &input, None), Change::None);
+        // A config change outranks an input change in the same burst.
+        assert_eq!(Change::Input.max_with(Change::Config), Change::Config);
+        assert_eq!(Change::None.max_with(Change::Input), Change::Input);
+
+        std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 }

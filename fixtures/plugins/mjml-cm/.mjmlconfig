@@ -1,0 +1,7 @@
+{
+  "packages": [
+    "mjml-cm/lib/cm-repeater.js",
+    "mjml-cm/lib/cm-layout.js",
+    "mjml-cm/lib/cm-image.js"
+  ]
+}

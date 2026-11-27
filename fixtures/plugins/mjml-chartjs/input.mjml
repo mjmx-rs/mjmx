@@ -1,0 +1,5 @@
+<mjml><mj-body>
+  <mj-section><mj-column>
+    <mj-chartjs chart="{type:'bar',data:{labels:['a','b'],datasets:[{data:[1,2]}]}}" alt="Sales" align="left" />
+  </mj-column></mj-section>
+</mj-body></mjml>

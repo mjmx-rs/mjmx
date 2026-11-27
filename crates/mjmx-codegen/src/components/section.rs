@@ -7,9 +7,11 @@ use std::fmt::Write;
 use crate::components::background::Background;
 use crate::components::css_class::{class_attr, css_class, suffix_css_classes};
 use crate::components::{Column, ColumnWidth, Group, Gutter};
-use crate::context::RenderContext;
+use crate::context::{ParentKind, RenderContext};
+use crate::custom::{ChildPos, Layout};
 use crate::render::{
-    Render, RenderResult, STYLE_CAPACITY, push_decl, render_children, render_element,
+    Render, RenderResult, STYLE_CAPACITY, gutter_refusal, is_plugin_child, push_decl,
+    render_children, render_element,
 };
 
 /// Renderer for `<mj-section>`.
@@ -60,12 +62,15 @@ impl<'a> Section<'a> {
         // borders (mjml's getBoxWidths).
         let box_width = width - horizontal_padding(padding) - border.map_or(0, horizontal_border);
 
-        // Non-raw layout children (columns and groups) share the row equally; a single
-        // child spans 100%. Integer math is exact for the divisors mjml emits.
+        // Non-raw layout children (columns, groups and plugin tags, all in mjml's
+        // `nonRawSiblings`) share the row equally; a single child spans 100%. Integer
+        // math is exact for the divisors mjml emits.
         let children: Vec<&Element> = self
             .element
             .element_children()
-            .filter(|el| matches!(el.tag, MjmlTag::MjColumn | MjmlTag::MjGroup))
+            .filter(|el| {
+                matches!(el.tag, MjmlTag::MjColumn | MjmlTag::MjGroup) || is_plugin_child(el, ctx)
+            })
             .collect();
         let count = children.len().max(1) as u32;
 
@@ -143,6 +148,11 @@ impl<'a> Section<'a> {
         } else {
             None
         };
+        if section_gutter.is_some()
+            && let Some(plugin) = children.iter().find(|el| is_plugin_child(el, ctx))
+        {
+            return Err(gutter_refusal(plugin));
+        }
         let total_children = self.element.element_children().count() as u32;
         let mut child_index = 0u32;
 
@@ -163,80 +173,96 @@ impl<'a> Section<'a> {
         buf.push_str(
             "<!--[if mso | IE]><table role=\"presentation\" border=\"0\" cellpadding=\"0\" cellspacing=\"0\"><tr><![endif]-->",
         );
-        render_children(self.element, ctx, buf, |child, ctx, buf| {
-            // Every child consumes an index (mjml counts raw children too), so `first`/
-            // `last` for the gutter geometry line up with mjml's `props.index`.
-            let index = child_index;
-            child_index += 1;
+        render_children(
+            self.element,
+            ParentKind::Layout,
+            ctx,
+            buf,
+            |child, ctx, buf| {
+                // Every child consumes an index (mjml counts raw children too), so `first`/
+                // `last` for the gutter geometry line up with mjml's `props.index`.
+                let index = child_index;
+                child_index += 1;
 
-            // Only columns and groups take part in the ghost row. Any other child is a
-            // raw element (mjml's `isRawElement`, i.e. mj-raw), which mjml's
-            // `renderWrappedChildren` emits directly — between the opened-and-closed row
-            // conditionals, never inside a ghost `<td>`.
-            if !matches!(child.tag, MjmlTag::MjColumn | MjmlTag::MjGroup) {
-                return render_element(child, ctx, buf);
-            }
-            // mjml's `renderWrappedChildren`: the ghost cell's class is the *child's*
-            // `css-class`, suffixed with `-outlook` (empty string when unset, which is
-            // why the bare `class=""` is always emitted).
-            let ghost_class = suffix_css_classes(css_class(ctx, child).as_deref(), "outlook");
-            match child.tag {
-                MjmlTag::MjGroup => {
-                    let raw = ctx.semantic.attribute(child, "width", None);
-                    let child_px = ColumnWidth::resolve(raw, count)
-                        .as_pixel_emitted(f64::from(box_width), ctx.options.compat);
-                    // The ghost cell carries the group's vertical-align when it is set.
-                    let mut style = String::with_capacity(STYLE_CAPACITY);
-                    if let Some(va) = ctx.semantic.attribute(child, "vertical-align", None) {
-                        push_decl(&mut style, "vertical-align", va);
-                    }
-                    let _ = write!(
-                        buf,
-                        "<!--[if mso | IE]><td class=\"{ghost_class}\" style=\"{style}width:{child_px}px;\" ><![endif]-->"
-                    );
-                    crate::render::traced(child, ctx, buf, |ctx, buf| {
-                        Group::new(child, count, section_gutter).render(ctx, buf)
-                    })?;
-                }
-                _ => {
-                    // The ghost cell mirrors the column's own vertical-align and carries
-                    // mjml's `getWidthAsPixel` — the column's own width (explicit `width`
-                    // attribute, or its equal share) resolved against the content box.
-                    let raw = ctx.semantic.attribute(child, "width", None);
-                    let width = ColumnWidth::resolve(raw, count);
-                    let child_px = width.as_pixel_emitted(f64::from(box_width), ctx.options.compat);
-                    let va = ctx
-                        .semantic
-                        .attribute(child, "vertical-align", Some("top"))
-                        .unwrap_or("top");
-                    // The column's section gutter: reduces the ghost cell nothing (width
-                    // stays full) but adds `getOutlookGutterStyles` padding after it.
-                    let column = Column::new(
-                        child,
-                        width,
-                        raw,
-                        count,
-                        Gutter {
-                            value: section_gutter,
-                            direction,
+                // Only columns and groups take part in the ghost row. Any other child is a
+                // raw element (mjml's `isRawElement`, i.e. mj-raw), which mjml's
+                // `renderWrappedChildren` emits directly — between the opened-and-closed row
+                // conditionals, never inside a ghost `<td>`.
+                if !matches!(child.tag, MjmlTag::MjColumn | MjmlTag::MjGroup) {
+                    // A plugin child writes mjml's section cell itself, from its position.
+                    if is_plugin_child(child, ctx) {
+                        ctx.child_pos = Some(ChildPos {
                             index,
-                            total: total_children,
-                        },
-                    );
-                    let outlook_padding = column
-                        .outlook_gutter_padding(f64::from(box_width))
-                        .map(|p| format!("padding:{p};"))
-                        .unwrap_or_default();
-                    let _ = write!(
-                        buf,
-                        "<!--[if mso | IE]><td class=\"{ghost_class}\" style=\"vertical-align:{va};width:{child_px}px;{outlook_padding}\" ><![endif]-->"
-                    );
-                    crate::render::traced(child, ctx, buf, |ctx, buf| column.render(ctx, buf))?;
+                            sibling: total_children,
+                            non_raw_siblings: count,
+                            layout: Layout::Section,
+                        });
+                    }
+                    return render_element(child, ctx, buf);
                 }
-            }
-            buf.push_str("<!--[if mso | IE]></td><![endif]-->");
-            Ok(())
-        })?;
+                // mjml's `renderWrappedChildren`: the ghost cell's class is the *child's*
+                // `css-class`, suffixed with `-outlook` (empty string when unset, which is
+                // why the bare `class=""` is always emitted).
+                let ghost_class = suffix_css_classes(css_class(ctx, child).as_deref(), "outlook");
+                match child.tag {
+                    MjmlTag::MjGroup => {
+                        let raw = ctx.semantic.attribute(child, "width", None);
+                        let child_px = ColumnWidth::resolve(raw, count)
+                            .as_pixel_emitted(f64::from(box_width), ctx.options.compat);
+                        // The ghost cell carries the group's vertical-align when it is set.
+                        let mut style = String::with_capacity(STYLE_CAPACITY);
+                        if let Some(va) = ctx.semantic.attribute(child, "vertical-align", None) {
+                            push_decl(&mut style, "vertical-align", va);
+                        }
+                        let _ = write!(
+                            buf,
+                            "<!--[if mso | IE]><td class=\"{ghost_class}\" style=\"{style}width:{child_px}px;\" ><![endif]-->"
+                        );
+                        crate::render::traced(child, ctx, buf, |ctx, buf| {
+                            Group::new(child, count, section_gutter).render(ctx, buf)
+                        })?;
+                    }
+                    _ => {
+                        // The ghost cell mirrors the column's own vertical-align and carries
+                        // mjml's `getWidthAsPixel` — the column's own width (explicit `width`
+                        // attribute, or its equal share) resolved against the content box.
+                        let raw = ctx.semantic.attribute(child, "width", None);
+                        let width = ColumnWidth::resolve(raw, count);
+                        let child_px =
+                            width.as_pixel_emitted(f64::from(box_width), ctx.options.compat);
+                        let va = ctx
+                            .semantic
+                            .attribute(child, "vertical-align", Some("top"))
+                            .unwrap_or("top");
+                        // The column's section gutter: reduces the ghost cell nothing (width
+                        // stays full) but adds `getOutlookGutterStyles` padding after it.
+                        let column = Column::new(
+                            child,
+                            width,
+                            raw,
+                            count,
+                            Gutter {
+                                value: section_gutter,
+                                direction,
+                                index,
+                                total: total_children,
+                            },
+                        );
+                        let outlook_padding = column
+                            .outlook_gutter_padding(f64::from(box_width))
+                            .map(|p| format!("padding:{p};"))
+                            .unwrap_or_default();
+                        let _ = write!(
+                            buf,
+                            "<!--[if mso | IE]><td class=\"{ghost_class}\" style=\"vertical-align:{va};width:{child_px}px;{outlook_padding}\" ><![endif]-->"
+                        );
+                        crate::render::traced(child, ctx, buf, |ctx, buf| column.render(ctx, buf))?;
+                    }
+                }
+                buf.push_str("<!--[if mso | IE]></td><![endif]-->");
+                Ok(())
+            },
+        )?;
         buf.push_str("<!--[if mso | IE]></tr></table><![endif]-->");
 
         ctx.container_width = saved;

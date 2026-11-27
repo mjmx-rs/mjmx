@@ -1,0 +1,6 @@
+<mjml><mj-body>
+  <mj-section><mj-column>
+    <mj-text>Scan me</mj-text>
+    <mj-qr-code value="https://x.test/ticket?id=42" color="#336699" padding="5px 25px" />
+  </mj-column></mj-section>
+</mj-body></mjml>

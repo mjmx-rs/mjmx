@@ -1,0 +1,4 @@
+<mjml><mj-body><mj-section><mj-column>
+  <mj-msobutton href="https://x.test" mso-width="220px">Click <b>now</b></mj-msobutton>
+  <mj-msobutton href="https://x.test" css-class="cta" align="left" padding="4px">Two</mj-msobutton>
+</mj-column></mj-section></mj-body></mjml>

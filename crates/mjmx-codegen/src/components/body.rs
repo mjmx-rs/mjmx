@@ -4,7 +4,7 @@ use mjmx_ast::Element;
 use mjmx_syntax::Length;
 use std::fmt::Write;
 
-use crate::context::RenderContext;
+use crate::context::{ParentKind, RenderContext};
 use crate::render::{Render, RenderResult, render_children, render_element};
 
 /// Renderer for `<mj-body>`.
@@ -98,9 +98,13 @@ impl<'a> Render<'a> for Body<'a> {
 
         // Only element children (sections) and comments render; whitespace text between
         // body-level components is not significant and is skipped.
-        render_children(self.element, ctx, buf, |child, ctx, buf| {
-            render_element(child, ctx, buf)
-        })?;
+        render_children(
+            self.element,
+            ParentKind::Body,
+            ctx,
+            buf,
+            |child, ctx, buf| render_element(child, ctx, buf),
+        )?;
 
         buf.push_str("</div>");
         Ok(())

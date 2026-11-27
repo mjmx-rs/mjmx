@@ -3,8 +3,8 @@
 //! under the "registered → renders, else the clean unknown-component error" rule.
 
 use mjmx::{
-    ComponentCx, ComponentRegistry, CustomComponent, Diagnostic, RenderOptions, ValidationLevel,
-    render, render_with_components,
+    ChildPos, ComponentCx, ComponentLookup, ComponentRegistry, CustomComponent, Diagnostic, Layout,
+    RenderOptions, ValidationLevel, render, render_with_components,
 };
 
 /// A leaf component that echoes its resolved `label` attribute into a `<span>`.
@@ -262,4 +262,357 @@ fn tier2_container_passes_strict_validation() {
         result.is_ok(),
         "registered container must pass strict validation: {result:?}"
     );
+}
+
+/// A leaf declaring mjml style `defaultAttributes` for the cell.
+struct Defaulted;
+
+impl CustomComponent for Defaulted {
+    fn tag(&self) -> &str {
+        "mj-defaulted"
+    }
+
+    fn render(&self, cx: &mut ComponentCx<'_, '_>) -> Result<(), Diagnostic> {
+        cx.write("<b>d</b>");
+        Ok(())
+    }
+
+    fn default_attribute(&self, name: &str) -> Option<&str> {
+        match name {
+            "align" => Some("center"),
+            "padding" => Some("10px 25px"),
+            "container-background-color" => Some("#eee"),
+            "css-class" => Some("dflt"),
+            _ => None,
+        }
+    }
+}
+
+#[test]
+fn cell_uses_component_defaults() {
+    let registry = ComponentRegistry::new().with(Defaulted);
+    let html = render_with_components(
+        &doc("<mj-defaulted />"),
+        &RenderOptions::default(),
+        &registry,
+    )
+    .expect("renders");
+    assert!(
+        html.contains("<td align=\"center\" class=\"dflt\" style=\"background:#eee;font-size:0px;padding:10px 25px;word-break:break-word;\"><b>d</b></td>"),
+        "{html}"
+    );
+}
+
+#[test]
+fn cell_cascade_wins_over_component_defaults() {
+    let registry = ComponentRegistry::new().with(Defaulted);
+    let html = render_with_components(
+        &doc("<mj-defaulted align=\"left\" css-class=\"mine\" />"),
+        &RenderOptions::default(),
+        &registry,
+    )
+    .expect("renders");
+    assert!(html.contains("<td align=\"left\" class=\"mine\""), "{html}");
+}
+
+/// A leaf whose body is raw content, echoed back.
+struct RawBadge;
+
+impl CustomComponent for RawBadge {
+    fn tag(&self) -> &str {
+        "mj-raw-badge"
+    }
+
+    fn render(&self, cx: &mut ComponentCx<'_, '_>) -> Result<(), Diagnostic> {
+        let inner = cx.raw_inner();
+        cx.write(&format!("<span>{inner}</span>"));
+        Ok(())
+    }
+}
+
+/// A lookup that declares `mj-raw-badge` an ending tag.
+#[derive(Debug)]
+struct Endings(ComponentRegistry);
+
+impl ComponentLookup for Endings {
+    fn get(&self, tag: &str) -> Option<&dyn CustomComponent> {
+        self.0.get(tag)
+    }
+
+    fn names(&self) -> Vec<&str> {
+        self.0.names().collect()
+    }
+
+    fn ending_tags(&self) -> Vec<&str> {
+        vec!["mj-raw-badge"]
+    }
+}
+
+const ENDING_BODY: &str = "<mj-raw-badge><b>hi</b> there</mj-raw-badge>";
+
+#[test]
+fn format_keeps_a_plugin_ending_body_verbatim() {
+    let lookup = Endings(ComponentRegistry::new().with(RawBadge));
+    let options = mjmx::FormatOptions::default();
+    let formatted =
+        mjmx::format_with_components(&doc(ENDING_BODY), &options, &lookup).expect("formats");
+    assert!(formatted.contains(ENDING_BODY), "{formatted}");
+    let blank = "<mj-raw-badge>   </mj-raw-badge>";
+    let formatted = mjmx::format_with_components(&doc(blank), &options, &lookup).expect("formats");
+    assert!(formatted.contains(blank), "{formatted}");
+}
+
+#[test]
+fn lint_knows_registered_tags_and_ending_bodies() {
+    let lookup = Endings(ComponentRegistry::new().with(RawBadge));
+    let diagnostics = mjmx::lint_with_components(&doc(ENDING_BODY), &lookup);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let builtin = mjmx::lint(&doc(ENDING_BODY));
+    assert!(
+        builtin.iter().any(|d| d.message.contains("unknown")),
+        "{builtin:?}"
+    );
+}
+
+#[cfg(feature = "plugins")]
+#[test]
+fn lint_reports_a_failing_preprocessor() {
+    let diagnostics =
+        mjmx::lint_with_components(&doc("<mj-text>x</mj-text>"), &Preprocessing { fail: true });
+    assert_eq!(diagnostics.len(), 1, "{diagnostics:?}");
+    assert_eq!(diagnostics[0].message, "preprocessor: boom");
+}
+
+#[cfg(feature = "http-loader")]
+#[test]
+fn http_render_uses_components() {
+    let dir = std::env::temp_dir().join(format!("mjmx-http-components-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("dir");
+    let file = dir.join("in.mjml");
+    std::fs::write(&file, doc("<mj-badge label=\"web\" />")).expect("file");
+    let registry = ComponentRegistry::new().with(Badge);
+    let rendered = mjmx::render_file_allow_http_with_components_diagnostics(
+        &file,
+        &RenderOptions::default(),
+        &registry,
+    );
+    std::fs::remove_dir_all(&dir).expect("cleanup");
+    let (html, _) = rendered.expect("renders");
+    assert!(html.contains("<span class=\"badge\">web</span>"), "{html}");
+}
+
+#[test]
+fn ending_tag_body_reaches_the_component_verbatim() {
+    let lookup = Endings(ComponentRegistry::new().with(RawBadge));
+    let html = render_with_components(
+        &doc("<mj-raw-badge>a <b>b</b></mj-raw-badge>"),
+        &RenderOptions::default(),
+        &lookup,
+    )
+    .expect("renders");
+    assert!(html.contains("<span>a <b>b</b></span>"), "{html}");
+}
+
+/// A leaf reporting its span and attribute layers, and contributing both head styles.
+struct Probe;
+
+impl CustomComponent for Probe {
+    fn tag(&self) -> &str {
+        "mj-probe"
+    }
+
+    fn render(&self, cx: &mut ComponentCx<'_, '_>) -> Result<(), Diagnostic> {
+        cx.add_style(".per-tag{}");
+        cx.add_component_head_style(".per-instance{}");
+        let span = cx.span();
+        let split = cx.mjml_attributes();
+        let attributes: Vec<String> = split
+            .attributes
+            .iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect();
+        let raw: Vec<String> = split
+            .raw
+            .iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect();
+        cx.write(&format!(
+            "<i>{}-{}|{}|{}</i>",
+            span.start,
+            span.end,
+            attributes.join(","),
+            raw.join(",")
+        ));
+        Ok(())
+    }
+}
+
+#[test]
+fn component_sees_its_span_attribute_layers_and_head_order() {
+    let probe = "<mj-probe a=\"1\" mj-class=\"c\" />";
+    let src = format!(
+        "<mjml><mj-head><mj-attributes><mj-class name=\"c\" b=\"2\" /></mj-attributes></mj-head><mj-body><mj-section><mj-column>{probe}</mj-column></mj-section></mj-body></mjml>"
+    );
+    let start = src.find(probe).expect("probe");
+    let end = start + probe.len();
+    let registry = ComponentRegistry::new().with(Probe);
+    let html = render_with_components(&src, &RenderOptions::default(), &registry).expect("renders");
+
+    assert!(
+        html.contains(&format!("<i>{start}-{end}|a=1,b=2|a=1</i>")),
+        "{html}"
+    );
+    let instance = html.find(".per-instance{}").expect("instance style");
+    let tag = html.find(".per-tag{}").expect("tag style");
+    assert!(instance < tag, "component head style comes first");
+}
+
+/// A leaf that takes its cell from the parent, as a plugin tag does.
+struct Pill;
+
+impl CustomComponent for Pill {
+    fn tag(&self) -> &str {
+        "mj-pill"
+    }
+
+    fn cell_from_parent(&self) -> bool {
+        true
+    }
+
+    fn render(&self, cx: &mut ComponentCx<'_, '_>) -> Result<(), Diagnostic> {
+        cx.write("<i>pill</i>");
+        Ok(())
+    }
+}
+
+fn render_pill(src: &str) -> Result<String, Vec<Diagnostic>> {
+    let registry = ComponentRegistry::new().with(Pill).with(Badge);
+    render_with_components(src, &RenderOptions::default(), &registry)
+}
+
+#[test]
+fn cell_from_parent_gets_a_cell_under_a_column() {
+    let html = render_pill(&doc("<mj-pill />")).expect("render");
+    assert!(
+        html.contains("<td style=\"font-size:0px;word-break:break-word;\"><i>pill</i></td>"),
+        "{html}"
+    );
+}
+
+#[test]
+fn cell_from_parent_gets_no_cell_under_the_body() {
+    let html = render_pill("<mjml><mj-body><mj-pill /></mj-body></mjml>").expect("render");
+    assert!(html.contains("<i>pill</i>"), "{html}");
+    assert!(
+        !html.contains("<td style=\"font-size:0px;word-break:break-word;\"><i>pill"),
+        "{html}"
+    );
+}
+
+/// A `cell_from_parent` leaf that writes where it sits.
+struct Where;
+
+impl CustomComponent for Where {
+    fn tag(&self) -> &str {
+        "mj-where"
+    }
+
+    fn cell_from_parent(&self) -> bool {
+        true
+    }
+
+    fn render(&self, cx: &mut ComponentCx<'_, '_>) -> Result<(), Diagnostic> {
+        let text = match cx.child_pos() {
+            Some(ChildPos {
+                index,
+                non_raw_siblings,
+                layout: Layout::Section,
+                ..
+            }) => format!("section {index}/{non_raw_siblings}"),
+            other => format!("{other:?}"),
+        };
+        cx.write(&format!("<i>{text}</i>"));
+        Ok(())
+    }
+}
+
+#[test]
+fn cell_from_parent_under_a_section_writes_its_own_cell() {
+    let registry = ComponentRegistry::new().with(Where);
+    let html = render_with_components(
+        "<mjml><mj-body><mj-section><mj-where /><mj-column><mj-text>c</mj-text></mj-column></mj-section></mj-body></mjml>",
+        &RenderOptions::default(),
+        &registry,
+    )
+    .expect("renders");
+    assert!(html.contains("<i>section 0/2</i>"), "{html}");
+    assert!(html.contains("mj-column-per-50"), "{html}");
+}
+
+#[test]
+fn a_native_leaf_under_a_section_is_not_counted() {
+    let html = render_pill(
+        "<mjml><mj-body><mj-section><mj-badge label=\"b\" /><mj-column><mj-text>c</mj-text></mj-column></mj-section></mj-body></mjml>",
+    )
+    .expect("renders");
+    assert!(html.contains("<span class=\"badge\">b</span>"), "{html}");
+    assert!(html.contains("mj-column-per-100"), "{html}");
+}
+
+#[test]
+fn native_leaf_keeps_its_cell_under_the_body() {
+    let html =
+        render_pill("<mjml><mj-body><mj-badge label=\"b\" /></mj-body></mjml>").expect("render");
+    assert!(
+        html.contains(
+            "<td style=\"font-size:0px;word-break:break-word;\"><span class=\"badge\">b</span></td>"
+        ),
+        "{html}"
+    );
+}
+
+/// A lookup with no components whose preprocessor rewrites `@@x@@`, or fails.
+#[cfg(feature = "plugins")]
+#[derive(Debug)]
+struct Preprocessing {
+    fail: bool,
+}
+
+#[cfg(feature = "plugins")]
+impl ComponentLookup for Preprocessing {
+    fn get(&self, _tag: &str) -> Option<&dyn CustomComponent> {
+        None
+    }
+
+    fn names(&self) -> Vec<&str> {
+        Vec::new()
+    }
+
+    fn preprocess(&self, source: &str) -> Option<Result<String, Diagnostic>> {
+        Some(if self.fail {
+            Err(Diagnostic::error("preprocessor: boom"))
+        } else {
+            Ok(source.replace("@@x@@", "rewritten"))
+        })
+    }
+}
+
+#[cfg(feature = "plugins")]
+#[test]
+fn preprocessors_run_before_parsing() {
+    let html = render_with_components(
+        &doc("<mj-text>@@x@@</mj-text>"),
+        &RenderOptions::default(),
+        &Preprocessing { fail: false },
+    )
+    .expect("renders");
+    assert!(html.contains(">rewritten</div>"), "{html}");
+
+    let errors = render_with_components(
+        &doc("<mj-text>@@x@@</mj-text>"),
+        &RenderOptions::default(),
+        &Preprocessing { fail: true },
+    )
+    .expect_err("fails");
+    assert_eq!(errors[0].message, "preprocessor: boom");
 }

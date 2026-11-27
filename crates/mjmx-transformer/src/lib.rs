@@ -50,8 +50,8 @@ pub use migrate::migrate;
 /// The default (`sandbox: false`, no roots) is the pre-5.x behaviour: any readable path
 /// resolves and a failure is a hard diagnostic. [`resolve_includes`] and
 /// [`resolve_includes_from`] use it; the `*_with` variants take an explicit one.
-#[derive(Debug, Clone, Default)]
-pub struct IncludeOptions {
+#[derive(Clone, Default)]
+pub struct IncludeOptions<'p> {
     /// Enforce mjml 5.4.0's path sandbox: an include that resolves outside the base
     /// directory (widened by [`roots`](Self::roots)) is *denied* — replaced with an
     /// `<!-- mj-include denied -->` comment and a soft warning, rather than resolved or
@@ -60,13 +60,29 @@ pub struct IncludeOptions {
     /// Extra directories the sandbox permits, on top of the including file's own
     /// directory. mjml's `includePath`. Ignored when [`sandbox`](Self::sandbox) is off.
     pub roots: Vec<PathBuf>,
+    /// mjml's preprocessors, run on each loaded mjml partial before it is parsed (never
+    /// on `css` or `html` includes, which mjml reads raw). An error stops the render.
+    pub preprocess: Option<&'p Preprocess<'p>>,
+}
+
+/// A preprocessor run on an included mjml partial's text.
+pub type Preprocess<'p> = dyn Fn(&str) -> Result<String, Diagnostic> + 'p;
+
+impl std::fmt::Debug for IncludeOptions<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IncludeOptions")
+            .field("sandbox", &self.sandbox)
+            .field("roots", &self.roots)
+            .field("preprocess", &self.preprocess.is_some())
+            .finish()
+    }
 }
 
 /// The invariant part of an include pass — the loader and the sandbox options — bundled
 /// so the walk carries one reference instead of two through every frame.
 struct Env<'e> {
     loader: &'e dyn IncludeLoader,
-    opts: &'e IncludeOptions,
+    opts: &'e IncludeOptions<'e>,
 }
 
 /// Resolve every `<mj-include>` in `document`, returning a rebuilt document and any
@@ -442,8 +458,24 @@ fn resolve_mjml_include<'a>(
         return;
     }
 
+    // mjml runs its preprocessors on every partial it parses. A failure is fatal there,
+    // so it is an error here, kept apart from the sandbox's soft load failures.
+    let contents = match env.opts.preprocess {
+        None => loaded.contents,
+        Some(preprocess) => match preprocess(&loaded.contents) {
+            Ok(text) => text,
+            Err(diag) => {
+                let mut error = Diagnostic::error(diag.message)
+                    .with_label(el.span, "preprocessing this partial failed");
+                error.help = diag.help;
+                diags.push(error);
+                return;
+            }
+        },
+    };
+
     // Copy the loaded source into the arena so the parsed nodes can share lifetime 'a.
-    let source = builder.atom(&loaded.contents).as_str();
+    let source = builder.atom(&contents).as_str();
     let parsed = mjmx_parser::parse(source, builder.allocator());
     // Surface malformed-partial diagnostics (spans are relative to the partial).
     diags.extend(parsed.errors);
@@ -573,6 +605,88 @@ mod tests {
                 find_tag(&el.children.iter().copied().collect::<Vec<_>>(), tag)
             }
         })
+    }
+
+    /// Every text node's value, in tree order.
+    fn all_text(nodes: &[Node<'_>], out: &mut String) {
+        for node in nodes {
+            match node {
+                Node::Text(text) => out.push_str(text.value.as_str()),
+                Node::Element(el) => {
+                    all_text(&el.children.iter().copied().collect::<Vec<_>>(), out);
+                }
+                Node::Comment(_) => {}
+            }
+        }
+    }
+
+    fn marker_to_x(text: &str) -> Result<String, Diagnostic> {
+        Ok(text.replace("@@x@@", "X"))
+    }
+
+    #[test]
+    fn preprocess_runs_on_mjml_partials_only() {
+        let alloc = Allocator::new();
+        let builder = AstBuilder::new(&alloc);
+        let files = HashMap::from([
+            (
+                PathBuf::from("/proj/part.mjml"),
+                "<mj-text>part @@x@@</mj-text>".to_string(),
+            ),
+            (
+                PathBuf::from("/proj/a.css"),
+                ".a{content:'@@x@@'}".to_string(),
+            ),
+            (PathBuf::from("/proj/b.html"), "<p>@@x@@</p>".to_string()),
+        ]);
+        let loader = MemLoader { files };
+        let ret = mjmx_parser::parse(
+            "<mjml><mj-head><mj-include path=\"./a.css\" type=\"css\" /></mj-head><mj-body><mj-include path=\"./part.mjml\" /><mj-include path=\"./b.html\" type=\"html\" /></mj-body></mjml>",
+            &alloc,
+        );
+        let opts = IncludeOptions {
+            preprocess: Some(&marker_to_x),
+            ..IncludeOptions::default()
+        };
+        let (doc, diags) =
+            resolve_includes_with(&builder, &ret.document, &loader, Path::new("/proj"), &opts);
+        assert!(diags.is_empty(), "{diags:?}");
+        let mut text = String::new();
+        all_text(&doc.children, &mut text);
+        assert!(text.contains("part X"), "{text}");
+        assert!(text.contains(".a{content:'@@x@@'}"), "{text}");
+        assert!(text.contains("<p>@@x@@</p>"), "{text}");
+    }
+
+    #[test]
+    fn a_preprocess_failure_is_an_error_even_in_the_sandbox() {
+        let dir = std::env::temp_dir().join(format!("mjmx-pre-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("dir");
+        std::fs::write(dir.join("part.mjml"), "<mj-text>x</mj-text>").expect("part");
+        let fail = |_: &str| -> Result<String, Diagnostic> {
+            Err(Diagnostic::error("preprocessor: boom").with_help("at x"))
+        };
+        let alloc = Allocator::new();
+        let builder = AstBuilder::new(&alloc);
+        let ret = mjmx_parser::parse(
+            "<mjml><mj-body><mj-include path=\"./part.mjml\" /></mj-body></mjml>",
+            &alloc,
+        );
+        for sandbox in [false, true] {
+            let opts = IncludeOptions {
+                sandbox,
+                preprocess: Some(&fail),
+                ..IncludeOptions::default()
+            };
+            let (_, diags) =
+                resolve_includes_with(&builder, &ret.document, &LocalLoader, &dir, &opts);
+            assert_eq!(diags.len(), 1, "{diags:?}");
+            assert_eq!(diags[0].severity, Severity::Error);
+            assert_eq!(diags[0].message, "preprocessor: boom");
+            assert_eq!(diags[0].help.as_deref(), Some("at x"));
+            assert_eq!(diags[0].labels.len(), 1);
+        }
+        std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 
     #[test]

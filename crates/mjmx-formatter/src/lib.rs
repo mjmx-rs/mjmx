@@ -63,8 +63,17 @@ impl Default for FormatOptions {
 /// the original source.
 #[must_use]
 pub fn format(document: &Document, options: &FormatOptions) -> String {
+    format_with(document, options, &[])
+}
+
+/// [`format`], also treating each raw tag in `ending` as an ending tag (a plugin's
+/// `endingTag`), whose body is kept verbatim. Pass the same list the document was
+/// parsed with, so the body is one text node.
+#[must_use]
+pub fn format_with(document: &Document, options: &FormatOptions, ending: &[&str]) -> String {
     let formatter = Formatter {
         indent_width: options.indent_width,
+        ending,
     };
     let mut out = String::new();
     for node in &document.children {
@@ -74,11 +83,12 @@ pub fn format(document: &Document, options: &FormatOptions) -> String {
 }
 
 /// Internal, stateless printer parameterized by the indentation step.
-struct Formatter {
+struct Formatter<'e> {
     indent_width: usize,
+    ending: &'e [&'e str],
 }
 
-impl Formatter {
+impl Formatter<'_> {
     /// Push `level` indentation steps of spaces.
     fn write_indent(&self, out: &mut String, level: usize) {
         for _ in 0..(level * self.indent_width) {
@@ -124,7 +134,7 @@ impl Formatter {
 
         // Raw-content elements always preserve their body verbatim (even when it is
         // only whitespace); an empty one self-closes.
-        if el.tag.is_ending_tag() {
+        if el.tag.is_ending_tag() || self.ending.contains(&el.raw_tag.as_str()) {
             match text_body(el) {
                 Some(body) => self.write_inline(out, el, level, &body),
                 None => self.write_self_close(out, el, level),
@@ -280,6 +290,23 @@ mod tests {
     fn raw_text_element_stays_inline() {
         let out = fmt("<mj-text>Hello <b>world</b></mj-text>");
         assert_eq!(out, "<mj-text>Hello <b>world</b></mj-text>\n");
+    }
+
+    #[test]
+    fn listed_ending_tags_keep_a_whitespace_body() {
+        let alloc = Allocator::new();
+        let src = "<mj-x>   </mj-x>";
+        let parsed = mjmx_parser::parse_with(
+            src,
+            &alloc,
+            &mjmx_parser::ParseOptions {
+                extra_ending: &["mj-x"],
+            },
+        );
+        let listed = format_with(&parsed.document, &FormatOptions::default(), &["mj-x"]);
+        assert_eq!(listed, "<mj-x>   </mj-x>\n");
+        let unlisted = format(&parsed.document, &FormatOptions::default());
+        assert_eq!(unlisted, "<mj-x />\n");
     }
 
     #[test]

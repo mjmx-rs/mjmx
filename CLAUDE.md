@@ -471,13 +471,12 @@ Tests: `mjmx-minifier/src/sanitize.rs` unit tests + `crates/mjmx/tests/sanitize_
   V4 goldens unmoved (no fixture sets one of these on a cell). Dimension mirror
   (`width`/`height` → `table`/`td`/`th`/`img`) already matched juice's `widthElements`/
   `heightElements` — no gap there.
-- **Won't port:** `skeleton`, `preprocessors`, `presets` — JS function / `require()` semantics.
-  Also `mjmlConfigPath` / `useMjmlConfigOptions` (was Tier 3): their *primary* purpose is
-  loading **custom components** from a `.mjmlconfig` via JS `require()`, which a Rust
-  compiler with no JS runtime cannot execute — the same boundary as `preprocessors` /
-  `skeleton`. The `options`-merge half alone (reading an `options` block out of
-  `.mjmlconfig` and folding it into `RenderOptions`) is not worth a bespoke config reader,
-  so the pair is dropped rather than half-implemented.
+- **Won't port:** `skeleton`, `presets` — JS function / `require()` semantics.
+  **Reversed for plugins (2026-11):** `.mjmlconfig` packages now run through the plugin
+  host (`crates/mjmx-plugin-host`), which loads them in the user's Node, Bun or Deno (`--js-runtime`); the CLI's
+  `--config` is `mjmlConfigPath`. `preprocessors` and `useMjmlConfigOptions` follow in
+  later milestones; the `options` block is still not honored. See `docs/plugins.md` and
+  `docs/design/mjml-plugin-host.md`.
 - Upstream oddities deliberately not copied: `--config.*` booleans don't coerce `"false"`;
   `juicePreserveTags` mutates the global juice module (mjmx's is per-render);
   `...juiceOptions` is spread last, letting a caller delete a document's own inline CSS
@@ -537,8 +536,26 @@ from a recognized head-only tag misplaced in the body ("not valid inside the bod
 linter was a **warning** whose help falsely claimed unknown tags "are rendered as-is"; it is
 now an **error** with accurate help, so lint and render tell the same story.
 
-**Custom components proper are won't-port via `.mjmlconfig`** (see "Won't port" above) but
-mjmx ships an mjmx-owned alternative: **`docs/design/custom-components.md`** — a small,
+**`.mjmlconfig` plugins run through the plugin host** (`docs/plugins.md`): each plugin
+tag is a `CustomComponent` whose `render` makes one round trip to Node, so plugins reuse
+the Tier 1 path below. Leaf plugins and plugin containers (builtin children render
+back through mjmx by node id, `ComponentCx::render_node`) and `renderMJML` fragments
+(parsed into the document arena, `ComponentCx::render_mjml`; a top level column there
+gets mjml's no props `mj-column-px-NaN`) and plugins under `mj-section`/`mj-group`/
+`mj-wrapper` (the host writes that parent's cell; position via `ComponentCx::child_pos`)
+and head plugins (handlers run before the body; `ComponentLookup::run_head_plugins`, behind
+codegen's `plugins` feature so wasm does not carry it) and preprocessors (only from a
+`.mjmlconfig.js` named with `--config`, as mjml; root via `ComponentLookup::preprocess`, mjml
+partials via `IncludeOptions.preprocess`, behind the umbrella's `plugins` feature) work today,
+with fourteen corpus packages matching real mjml under `fixtures/plugins` (rendered under
+strict validation). The CLI's render, `--watch` (host restart on config change or death),
+`--allow-http-includes`, `lint` and `fmt` (plugin ending bodies verbatim, never preprocessed)
+and `mjmx dev` (one `HostSlot` shared by watcher and preview; `/whence` off with a config)
+all load plugins through one `PluginArgs`; `mjmx lsp` snapshots the plugin tags once at
+`initialize` (only from the `mjmlConfigPath` option, never discovered: opening a folder must
+not run its plugin JS; never preprocesses)
+(`docs/design/mjml-plugin-host.md`). Alongside it, mjmx ships its own native extension
+point: **`docs/design/custom-components.md`** — a small,
 versioned `ComponentCx` contract (leaf-only first), a native Rust trait plus (future)
 napi/wasm/python callbacks over one shared shape, with the cross-binding rule
 "registered → renders, else the clean unknown-component error".
@@ -815,7 +832,7 @@ Non-negotiable. These are enforced locally, not by a service — the repo has **
   or any other agent attribution — not in commits, not in PR descriptions, not in tags.
   Write the message as a plain conventional commit describing the change.
 - **Full test suite before every push.** `make preflight` (= `lint test napi-test
-  wasm-test`) must pass. It is the pre-push gate precisely *because* there is no CI: a
+  wasm-test plugin-test plugin-runtimes`) must pass. It is the pre-push gate precisely *because* there is no CI: a
   green `cargo test --workspace` alone is not enough, since the napi and wasm smoke tests
   live outside it and have gone stale before (see the V5-default flip under "Planned
   next"). Install the hook once per clone with `make hooks`
@@ -826,7 +843,10 @@ Non-negotiable. These are enforced locally, not by a service — the repo has **
   and that the `wasm-bindgen` CLI matches the workspace's `=0.2.100` pin exactly — the
   pin is read out of `Cargo.toml` by the Makefile, never duplicated — each failure
   carrying its install command. One-time per machine:
-  `cargo install wasm-bindgen-cli --version 0.2.100`. (`wasm-opt`/binaryen stays
+  `cargo install wasm-bindgen-cli --version 0.2.100`. The plugin runtime leg is a
+  hard requirement too: `make runtime-tools` checks `bun` and `deno` are on `PATH`
+  (one time: `brew install bun deno`), and `plugin-runtimes` runs the plugin host
+  and CLI tests under each with `MJMX_REQUIRE_RUNTIMES=1`. (`wasm-opt`/binaryen stays
   optional: it only shrinks the artifact and already no-ops when absent — but note
   `make wasm-release` *does* require it, and the size report in `make wasm-opt` had a
   macOS-only bug until 2026-07-28: BSD `wc -c < file` pads its output with leading

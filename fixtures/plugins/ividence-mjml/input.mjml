@@ -1,0 +1,12 @@
+<mjml>
+  <mj-head>
+    <mj-ividence context-id="ctx1" host="ads.x.test" />
+  </mj-head>
+  <mj-body>
+    <mj-section><mj-column>
+      <mj-text>Sponsored</mj-text>
+      <mj-ividence-tag slot="1" responsive="true" />
+    </mj-column></mj-section>
+    <mj-ividence-open />
+  </mj-body>
+</mjml>

@@ -25,6 +25,7 @@ mjmx-semantic = { version = "0.1.0", path = "crates/mjmx-semantic" }
 mjmx-codegen = { version = "0.1.0", path = "crates/mjmx-codegen" }
 mjmx-sourcemap = { version = "0.1.0", path = "crates/mjmx-sourcemap" }
 mjmx-linter = { version = "0.1.0", path = "crates/mjmx-linter" }
+mjmx-plugin-host = { version = "0.1.0", path = "crates/mjmx-plugin-host" }
 mjmx-traverse = { version = "0.1.0", path = "crates/mjmx-traverse" }
 mjmx-transformer = { version = "0.1.0", path = "crates/mjmx-transformer" }
 mjmx-html-tokenizer = { version = "0.1.0", path = "crates/mjmx-html-tokenizer" }

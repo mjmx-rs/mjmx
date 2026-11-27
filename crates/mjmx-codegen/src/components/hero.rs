@@ -13,7 +13,7 @@ use mjmx_ast::Element;
 use std::fmt::Write;
 
 use crate::components::css_class::{class_attr, css_class};
-use crate::context::RenderContext;
+use crate::context::{ParentKind, RenderContext};
 use crate::render::{
     Render, RenderResult, is_raw_element, push_decl, render_children, render_element,
 };
@@ -168,17 +168,23 @@ impl<'a> Render<'a> for Hero<'a> {
             "<table border=\"0\" cellpadding=\"0\" cellspacing=\"0\" role=\"presentation\" style=\"width:100%;margin:0px;\">",
         );
         buf.push_str("<tbody>");
-        render_children(self.element, ctx, buf, |child, ctx, buf| {
-            // mjml's `renderChildren`: a raw element (mj-raw) renders directly into the
-            // tbody; every other child is wrapped in its own row.
-            if is_raw_element(child) {
-                return render_element(child, ctx, buf);
-            }
-            buf.push_str("<tr>");
-            render_element(child, ctx, buf)?;
-            buf.push_str("</tr>");
-            Ok(())
-        })?;
+        render_children(
+            self.element,
+            ParentKind::Cell,
+            ctx,
+            buf,
+            |child, ctx, buf| {
+                // mjml's `renderChildren`: a raw element (mj-raw) renders directly into the
+                // tbody; every other child is wrapped in its own row.
+                if is_raw_element(child) {
+                    return render_element(child, ctx, buf);
+                }
+                buf.push_str("<tr>");
+                render_element(child, ctx, buf)?;
+                buf.push_str("</tr>");
+                Ok(())
+            },
+        )?;
         buf.push_str("</tbody></table></td></tr></tbody></table></div>");
 
         buf.push_str("<!--[if mso | IE]></td></tr></table><![endif]-->");
