@@ -553,7 +553,9 @@ with fourteen corpus packages matching real mjml under `fixtures/plugins` (rende
 strict validation). The CLI's render, `--watch` (host restart on config change or death),
 `--allow-http-includes`, `lint` and `fmt` (plugin ending bodies verbatim, never preprocessed)
 and `mjmx dev` (one `HostSlot` shared by watcher and preview; `/whence` off with a config)
-all load plugins through one `PluginArgs`; `mjmx lsp` snapshots the plugin tags once at
+all load plugins through one `PluginArgs`; only render and `--watch` discover a cwd
+`.mjmlconfig` (mjml parity), while `lint`, `fmt` and `dev` load only `--config`, since a
+config runs code (`ConfigLookup`, `docs/design/mjml-plugin-host-explicit-config.md`); `mjmx lsp` snapshots the plugin tags once at
 `initialize` (only from the `mjmlConfigPath` option, never discovered: opening a folder must
 not run its plugin JS; never preprocesses)
 (`docs/design/mjml-plugin-host.md`). Alongside it, mjmx ships its own native extension

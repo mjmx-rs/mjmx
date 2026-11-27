@@ -46,7 +46,7 @@
 
 use std::fs;
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -410,17 +410,19 @@ struct RenderArgs {
     plugins: PluginArgs,
 }
 
-/// The plugin flags shared by render, `lint` and `fmt`.
+/// The plugin flags shared by render, `lint`, `fmt` and `dev`.
 #[derive(Debug, Args)]
 struct PluginArgs {
-    /// The `.mjmlconfig` whose plugin packages to load. Without it, a `.mjmlconfig`
-    /// in the current directory is used, as mjml does. Plugins run in the runtime
+    /// The `.mjmlconfig` whose plugin packages to load. Without it, render and
+    /// `--watch` use a `.mjmlconfig` in the current directory, as mjml does; `lint`,
+    /// `fmt` and `dev` load plugins only from this flag. Plugins run in the runtime
     /// `--js-runtime` names (Node by default). [mjml: `mjmlConfigPath`]
     #[arg(long, value_name = "PATH")]
     config: Option<PathBuf>,
 
-    /// Do not look for a `.mjmlconfig` in the current directory: use builtin
-    /// components only, as before plugin support. [mjmx extension]
+    /// Render and `--watch`: do not look for a `.mjmlconfig` in the current
+    /// directory, use builtin components only. Accepted, and a no op, on `lint`,
+    /// `fmt` and `dev`, which never look. [mjmx extension]
     #[arg(long, conflicts_with = "config")]
     no_plugins: bool,
 
@@ -444,6 +446,35 @@ enum Discovered {
     No,
 }
 
+/// Where a command looks for a plugin config.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConfigLookup {
+    /// `--config`, else a `.mjmlconfig` in the current directory (render, `--watch`).
+    CurrentDir,
+    /// `--config` only: loading a config runs its plugins' code, and `lint`, `fmt`
+    /// and `dev` are run over checkouts nobody has read.
+    NamedOnly,
+}
+
+/// What the lookup found.
+#[derive(Debug, PartialEq, Eq)]
+enum Found {
+    Load(PathBuf, Discovered),
+    /// A `.mjmlconfig` in the directory that `NamedOnly` does not load.
+    Ignored(PathBuf),
+    None,
+}
+
+/// The note for a config `NamedOnly` skipped.
+const IGNORED_NOTE: &str = "mjmx: note: ignoring .mjmlconfig in the current directory; pass --config .mjmlconfig to load its plugins";
+
+/// Whether a skipped config is reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Note {
+    Print,
+    Silent,
+}
+
 /// Whether a command runs the config's preprocessors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Preprocessors {
@@ -454,26 +485,48 @@ enum Preprocessors {
 }
 
 impl PluginArgs {
-    /// The plugin config to load: `--config`, else `.mjmlconfig` in the current
-    /// directory unless `--no-plugins`. The flag says whether it was discovered:
-    /// mjml runs preprocessors only from a config it was given.
-    fn plugin_config(&self) -> Option<(PathBuf, Discovered)> {
+    /// The lookup in `dir`: `--config` always; else, unless `--no-plugins`, a
+    /// `.mjmlconfig` there (a `.mjmlconfig.js` is never discovered), loaded for
+    /// `CurrentDir` and only reported for `NamedOnly`.
+    fn config_in(&self, dir: Option<&Path>, lookup: ConfigLookup) -> Found {
         if let Some(path) = &self.config {
-            return Some((path.clone(), Discovered::No));
+            return Found::Load(path.clone(), Discovered::No);
         }
         if self.no_plugins {
-            return None;
+            return Found::None;
         }
-        std::env::current_dir()
-            .ok()
-            .and_then(|dir| HostHandle::discover(&dir))
-            .map(|path| (path, Discovered::Yes))
+        match (dir.and_then(HostHandle::discover), lookup) {
+            (None, _) => Found::None,
+            (Some(path), ConfigLookup::CurrentDir) => Found::Load(path, Discovered::Yes),
+            (Some(path), ConfigLookup::NamedOnly) => Found::Ignored(path),
+        }
+    }
+
+    /// The plugin config to load, from the current directory. The flag says whether
+    /// it was discovered: mjml runs preprocessors only from a config it was given.
+    fn plugin_config(&self, lookup: ConfigLookup, note: Note) -> Option<(PathBuf, Discovered)> {
+        let dir = std::env::current_dir().ok();
+        match self.config_in(dir.as_deref(), lookup) {
+            Found::Load(path, discovered) => Some((path, discovered)),
+            Found::Ignored(_) => {
+                if note == Note::Print {
+                    eprintln!("{IGNORED_NOTE}");
+                }
+                None
+            }
+            Found::None => None,
+        }
     }
 
     /// Start the host for the config, if there is one. `Err` carries the message the
     /// command prints before exiting non zero.
-    fn start(&self, preprocessors: Preprocessors) -> Result<Option<HostHandle>, String> {
-        match self.plugin_config() {
+    fn start(
+        &self,
+        preprocessors: Preprocessors,
+        lookup: ConfigLookup,
+        note: Note,
+    ) -> Result<Option<HostHandle>, String> {
+        match self.plugin_config(lookup, note) {
             None => Ok(None),
             Some((path, discovered)) => start_host(&path, discovered, preprocessors, self),
         }
@@ -610,7 +663,7 @@ fn run_dev(args: DevArgs) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let plugins = match session_host_config(&args.plugins) {
+    let plugins = match session_host_config(&args.plugins, ConfigLookup::NamedOnly) {
         Ok(plugins) => plugins,
         Err(err) => {
             eprintln!("mjmx: {err}");
@@ -643,7 +696,10 @@ fn run_fmt(args: &FmtArgs) -> ExitCode {
         }
     };
 
-    let host = match args.plugins.start(Preprocessors::Off) {
+    let host = match args
+        .plugins
+        .start(Preprocessors::Off, ConfigLookup::NamedOnly, Note::Silent)
+    {
         Ok(host) => host,
         Err(err) => {
             eprintln!("mjmx: {err}");
@@ -746,7 +802,11 @@ fn run_lint(args: &LintArgs) -> ExitCode {
         }
     };
 
-    let host = match args.plugins.start(Preprocessors::FromConfig) {
+    let host = match args.plugins.start(
+        Preprocessors::FromConfig,
+        ConfigLookup::NamedOnly,
+        Note::Print,
+    ) {
         Ok(host) => host,
         Err(err) => {
             eprintln!("mjmx: {err}");
@@ -790,7 +850,11 @@ fn run_render(args: &RenderArgs) -> ExitCode {
         return run_watch(args, &options);
     }
 
-    let host = match args.plugins.start(Preprocessors::FromConfig) {
+    let host = match args.plugins.start(
+        Preprocessors::FromConfig,
+        ConfigLookup::CurrentDir,
+        Note::Print,
+    ) {
         Ok(host) => host,
         Err(err) => {
             eprintln!("mjmx: {err}");
@@ -913,8 +977,11 @@ fn start_host(
 
 /// The config for a long running session (`--watch`, `mjmx dev`), its path canonical
 /// so file events can be matched to it. `Err` is printed before exiting.
-fn session_host_config(plugins: &PluginArgs) -> Result<Option<HostConfig>, String> {
-    let Some((config, discovered)) = plugins.plugin_config() else {
+fn session_host_config(
+    plugins: &PluginArgs,
+    lookup: ConfigLookup,
+) -> Result<Option<HostConfig>, String> {
+    let Some((config, discovered)) = plugins.plugin_config(lookup, Note::Print) else {
         return Ok(None);
     };
     let canonical = config.canonicalize().map_err(|err| {
@@ -945,7 +1012,7 @@ fn run_watch(args: &RenderArgs, options: &RenderOptions) -> ExitCode {
         Some(path) => watch::OutputTarget::File(path.clone()),
         None => watch::OutputTarget::Derived(watch::derive_output_path(input)),
     };
-    let plugins = match session_host_config(&args.plugins) {
+    let plugins = match session_host_config(&args.plugins, ConfigLookup::CurrentDir) {
         Ok(plugins) => plugins,
         Err(err) => {
             eprintln!("mjmx: {err}");
@@ -1825,7 +1892,8 @@ mod tests {
         assert_eq!(args.plugins.config, Some(PathBuf::from("x/.mjmlconfig")));
         assert_eq!(args.plugins.js_timeout, 5);
         assert_eq!(
-            args.plugins.plugin_config(),
+            args.plugins
+                .plugin_config(ConfigLookup::NamedOnly, Note::Silent),
             Some((PathBuf::from("x/.mjmlconfig"), Discovered::No))
         );
         assert_eq!(render_args(&["in.mjml"]).plugins.js_timeout, 10);
@@ -1864,9 +1932,62 @@ mod tests {
         assert_eq!(
             render_args(&["in.mjml", "--no-plugins"])
                 .plugins
-                .plugin_config(),
+                .plugin_config(ConfigLookup::CurrentDir, Note::Silent),
             None
         );
         assert!(Cli::try_parse_from(["mjmx", "in.mjml", "--no-plugins", "--config", "x"]).is_err());
+    }
+
+    #[test]
+    fn config_lookup_loads_named_configs_and_reports_skipped_ones() {
+        let root = std::env::temp_dir().join(format!("mjmx-config-in-{}", std::process::id()));
+        let with = root.join("with");
+        let js_only = root.join("js");
+        let empty = root.join("empty");
+        for dir in [&with, &js_only, &empty] {
+            std::fs::create_dir_all(dir).expect("dir");
+        }
+        std::fs::write(with.join(".mjmlconfig"), "{}").expect("config");
+        std::fs::write(js_only.join(".mjmlconfig.js"), "").expect("js config");
+
+        let plain = render_args(&["in.mjml"]).plugins;
+        let named = render_args(&["in.mjml", "--config", "c"]).plugins;
+        let off = render_args(&["in.mjml", "--no-plugins"]).plugins;
+        let found = with.join(".mjmlconfig");
+        let cases = [
+            (
+                plain.config_in(Some(&with), ConfigLookup::CurrentDir),
+                Found::Load(found.clone(), Discovered::Yes),
+            ),
+            (
+                plain.config_in(Some(&with), ConfigLookup::NamedOnly),
+                Found::Ignored(found),
+            ),
+            (
+                plain.config_in(Some(&js_only), ConfigLookup::NamedOnly),
+                Found::None,
+            ),
+            (
+                plain.config_in(Some(&empty), ConfigLookup::CurrentDir),
+                Found::None,
+            ),
+            (plain.config_in(None, ConfigLookup::CurrentDir), Found::None),
+            (
+                named.config_in(Some(&with), ConfigLookup::NamedOnly),
+                Found::Load(PathBuf::from("c"), Discovered::No),
+            ),
+            (
+                off.config_in(Some(&with), ConfigLookup::CurrentDir),
+                Found::None,
+            ),
+            (
+                off.config_in(Some(&with), ConfigLookup::NamedOnly),
+                Found::None,
+            ),
+        ];
+        std::fs::remove_dir_all(&root).expect("cleanup");
+        for (index, (got, want)) in cases.into_iter().enumerate() {
+            assert_eq!(got, want, "case {index}");
+        }
     }
 }

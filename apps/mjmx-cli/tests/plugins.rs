@@ -559,3 +559,43 @@ fn a_runtime_path_and_flag_that_disagree_fail() {
         "{stderr}"
     );
 }
+
+/// A `.mjmlconfig` in the current directory runs code; lint never loads it unnamed,
+/// and says how to load it.
+#[test]
+fn lint_ignores_a_discovered_config_with_a_note() {
+    let source = in_column("<mj-frag-text>hi</mj-frag-text>");
+    let output = mjmx_stdin(&host_case("fragment"), &["lint"], &source);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        format!("{stdout}{stderr}").contains("mj-frag-text"),
+        "the plugin tag is unknown: {stdout}{stderr}"
+    );
+    assert!(
+        stderr.contains("ignoring .mjmlconfig in the current directory; pass --config .mjmlconfig"),
+        "{stderr}"
+    );
+}
+
+/// fmt never loads an unnamed config either, and stays silent about it.
+#[test]
+fn fmt_ignores_a_discovered_config_silently() {
+    let body = "<mj-frag-text><b>hi</b> there</mj-frag-text>";
+    let output = mjmx_stdin(&host_case("fragment"), &["fmt"], &in_column(body));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !stdout.contains(body),
+        "the ending body is formatted as markup: {stdout}"
+    );
+    assert!(
+        output.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

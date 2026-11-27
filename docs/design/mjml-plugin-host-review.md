@@ -897,3 +897,23 @@ Deno runs `eval --no-config --no-npm --no-remote`, with a regression test;
 `plugin-runtimes` joins `preflight` as a hard requirement with install hints;
 neutral error text with per front end hints; the LSP option cut (the env var
 covers it); minors written into the plan.
+
+# Explicit config plan, round 1
+
+Target: `docs/design/mjml-plugin-host-explicit-config.md` (lint, fmt and dev
+load plugins only with `--config`). Reviewer: one implementation readiness
+instance (1 blocker, 4 important, 4 minor).
+
+Blocker: the test directory had only a `.mjmlconfig.js`, which is never
+discovered. Important: when the note fires for a `.mjmlconfig.js`; a note on
+`fmt` breaks its quiet design; where the note prints and how to unit test it;
+the `--no-plugins` help. Minor: no existing test moves, unit test call sites,
+a name too close to `Discovered`, incomplete docs list.
+
+## Resolution
+
+Status: resolved, all fixes accepted (auto accept) and applied as round 2:
+tests in `_host/fragment`; a directory taking `config_in` returning `Load`,
+`Ignored` or `None`; the note on lint and dev only, never for a
+`.mjmlconfig.js`; `ConfigLookup` naming; both help texts and the full docs
+list.

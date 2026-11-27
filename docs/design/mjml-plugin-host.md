@@ -594,6 +594,9 @@ Same rule as mjml: `.mjmlconfig` in the working directory, or the file
 `--config <path>` names (the `mjmlConfigPath` equivalent, flat as the CLI
 already flattens mjml's dotted `--config.*` flags). Preprocessors run only with
 `--config` or `--use-mjmlconfig-options`, as in mjml.
+Changed later: only render and `--watch` discover the working directory's
+config; `lint`, `fmt` and `dev` load only `--config`
+(`mjml-plugin-host-explicit-config.md`).
 
 A new `PluginArgs { config, js_runtime, js_timeout, use_mjmlconfig_options }`
 is flattened into the render, `dev`, `lint` and `fmt` commands (not into

@@ -9,7 +9,7 @@ echo '{ "packages": ["mjml-msobutton"] }' > .mjmlconfig
 mjmx email.mjml
 ```
 
-When the current directory has a `.mjmlconfig`, `mjmx` starts Node, loads the
+When the current directory has a `.mjmlconfig`, rendering starts Node, loads the
 packages with your installed `mjml-core`, and renders each plugin tag through the
 real plugin class. Output matches `mjml` with the same config.
 
@@ -20,15 +20,15 @@ real plugin class. Output matches `mjml` with the same config.
   2.9.8; older versions are not checked.
 - `mjml` (or at least `mjml-core`) and the plugin packages installed where the
   config can `require` them.
-- A `.mjmlconfig` in the current directory now always needs a runtime. Pass
-  `--no-plugins` to render with builtin components only.
+- A `.mjmlconfig` in the current directory now always needs a runtime when
+  rendering. Pass `--no-plugins` to render with builtin components only.
 
 ## Flags
 
 | flag | meaning |
 | --- | --- |
 | `--config <PATH>` | the config to load (mjml's `mjmlConfigPath`); a `.mjmlconfig.js` loads only this way |
-| `--no-plugins` | ignore a `.mjmlconfig` in the current directory |
+| `--no-plugins` | render and `--watch`: ignore a `.mjmlconfig` in the current directory |
 | `--js-timeout <SECONDS>` | per plugin request, default 10 |
 | `--js-runtime <RUNTIME>` | `node` (default), `bun` or `deno` |
 
@@ -45,7 +45,12 @@ with npm as for Node. Deno runs with all permissions, like Node and Bun. Bun
 still reads a `bunfig.toml` and `.env` in the working directory.
 
 These flags work on render (including `--watch` and `--allow-http-includes`),
-`mjmx lint`, `mjmx fmt` and `mjmx dev`. If the host cannot start, each command
+`mjmx lint`, `mjmx fmt` and `mjmx dev`. Only render and `--watch` pick up a
+`.mjmlconfig` in the current directory, as `mjml` does. `lint`, `fmt` and `dev`
+load plugins only from `--config`: loading a config runs its plugins' code, and
+these commands are often run over checkouts nobody has read. When `lint` or
+`dev` skips a `.mjmlconfig` there, it prints a note naming `--config`; `fmt`
+stays silent (format on save would print it every time). If the host cannot start, each command
 prints `mjmx: plugin host: …` and exits non zero (`mjmx dev` exits only on a
 missing config; a later failure shows on the preview's error page).
 
