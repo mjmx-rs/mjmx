@@ -60,7 +60,9 @@ the one matching your host:
 | macOS Apple Silicon | `@mjmx-rs/node-darwin-arm64` |
 | Windows x64 | `@mjmx-rs/node-win32-x64-msvc` |
 
-No postinstall script, no compiler needed on the install machine. Both module systems
+The Linux builds need glibc 2.17 or newer (RHEL 7, Amazon Linux 2, Debian 9 and
+later); musl (Alpine) is not built yet. No postinstall script, no compiler needed on
+the install machine. Both module systems
 resolve:
 
 ```js

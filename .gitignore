@@ -18,3 +18,4 @@ pkg/
 # Scratch copies the CLI's watch test makes inside fixtures/plugins (so node_modules
 # resolves); its guard removes them, this catches a killed run.
 /fixtures/plugins/_watch-*/
+/dist/

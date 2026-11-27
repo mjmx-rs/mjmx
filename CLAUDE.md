@@ -782,9 +782,14 @@ categories, umbrella README, docs.rs metadata, and a green `cargo publish --work
        flip (a stale staged `.node` had hidden it): they assumed V4 include-resolution and
        the V4 `style=""` skeleton. Fixed by pinning the affected checks to `mjmlVersion: 4`
        or opting in with `ignoreIncludes: false`; `make napi-test` / `make wasm-test` green.
-     - **Still open:** a CI release workflow (`@napi-rs/cli`'s GitHub Actions flow) to
-       cross-build every triple and `npm publish` `@mjmx-rs/node`. The wasm package is published and
-       needs no cross-build (one portable artifact), which is exactly why it shipped first.
+     - **Releases are local, never hosted CI** (the user's rule: no CI on GitHub or
+       GitLab). `make napi-dist` cross builds all five triples on an Apple Silicon Mac
+       (zig for Linux with a glibc 2.17 floor, cargo-xwin for Windows), `make
+       napi-dist-test` tests what can run here (Docker for Linux, Rosetta for darwin
+       x64; Windows is never run), and `make napi-stage`/`napi-publish`/`napi-verify`/
+       `napi-promote` publish from the maintainer's terminal with npm's 2FA prompt,
+       under `next` first. See `docs/releasing.md`. Not yet published: needs Rosetta
+       and the xwin license accepted on the release machine, then a first release.
    - Rust: the umbrella's published-quality metadata is **done** (docs.rs metadata,
      crate-level docs, keywords, categories, crate README) but the crate itself is **not on
      crates.io** — see the distribution decision above; consumed by git dependency.

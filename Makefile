@@ -41,7 +41,7 @@ WASM_OPT_FLAGS ?= -Oz
 
 BENCH_DIR := benches/perf
 
-.PHONY: help build release run test check fmt fmt-check clippy lint doc clean ci preflight coverage coverage-html hooks napi napi-test wasm wasm-tools wasm-opt wasm-release wasm-test lsp lsp-test cli-lsp-test bench bench-write plugin-fixtures plugin-goldens plugin-test runtime-tools plugin-runtimes
+.PHONY: help build release run test check fmt fmt-check clippy lint doc clean ci preflight coverage coverage-html hooks napi napi-test wasm wasm-tools wasm-opt wasm-release wasm-test lsp lsp-test cli-lsp-test bench bench-write plugin-fixtures plugin-goldens plugin-test runtime-tools plugin-runtimes release-check napi-dist napi-dist-test napi-stage napi-pack-check napi-publish napi-verify napi-promote
 
 help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-14s\033[0m %s\n", $$1, $$2}'
@@ -176,9 +176,43 @@ plugin-goldens: plugin-fixtures ## Regenerate the plugin goldens from real mjml 
 plugin-test: plugin-fixtures ## Plugin host, CLI, dev server and LSP tests against real Node (no skipping)
 	MJMX_REQUIRE_NODE=1 $(CARGO) test -p mjmx-plugin-host -p mjmx-cli -p mjmx-dev-server -p mjmx-language-server
 
-# The project has no CI. `preflight` is the pre-push gate: everything `ci` runs,
-# plus the node smoke tests and plugin tests that need a real Node. The first run
-# on a clone installs the plugin fixtures with `npm ci`, which needs the network.
+release-check: ## Test the release scripts and check every package is at one version
+	$(NODE) --test 'scripts/test/*.test.mjs'
+	$(NODE) scripts/release-check.mjs versions $$($(NODE) -p "require('./$(NAPI_DIR)/package.json').version")
+
+# Releasing @mjmx-rs/node from this machine (docs/releasing.md). None of these join
+# preflight: they cross compile all five targets and need Docker, Rosetta and xwin.
+NAPI_TRIPLES := darwin-arm64 darwin-x64 linux-x64-gnu linux-arm64-gnu win32-x64-msvc
+NAPI_VERSION = $$($(NODE) -p "require('./$(NAPI_DIR)/package.json').version")
+
+napi-dist: ## Build @mjmx-rs/node for all five targets into dist/napi
+	scripts/napi-dist.sh build $(NAPI_TRIPLES)
+
+napi-dist-test: ## Test every built target that can run here (Docker for Linux, Rosetta for darwin-x64)
+	scripts/napi-dist.sh test $(NAPI_TRIPLES)
+
+napi-stage: ## Copy dist/napi into the npm/<triple> packages and check each tarball
+	cd $(NAPI_DIR) && npx --yes -p @napi-rs/cli@3.7.4 napi artifacts -d ../../dist/napi
+	$(MAKE) napi-pack-check
+
+# npm publish --dry-run does not check that `files` exist, so every publish goes
+# through this first.
+napi-pack-check: ## Check every platform tarball holds its binary
+	set -e; for dir in $(NAPI_DIR)/npm/*/; do $(NODE) scripts/release-check.mjs pack "$$dir"; done
+
+napi-publish: release-check napi-pack-check ## Publish all six packages under the next dist tag (DRY_RUN=1 to rehearse)
+	$(NODE) scripts/release-check.mjs publish $(NAPI_VERSION) $(if $(DRY_RUN),--dry-run,next)
+
+napi-verify: ## Install @mjmx-rs/node@next from npm (Docker Linux x64 and arm64, and here) and render
+	scripts/napi-verify.sh
+
+napi-promote: ## Move the latest dist tag to this version on all six packages
+	$(NODE) scripts/release-check.mjs promote $(NAPI_VERSION)
+
+# No CI gates pushes: `preflight` is the pre-push gate, everything `ci` runs plus the
+# node smoke tests, plugin tests and runtime tests that need real Node, Bun and Deno.
+# Releases are local too (napi-dist and friends, above). The first
+# run on a clone installs the plugin fixtures with `npm ci`, which needs the network.
 runtime-tools: ## Verify Bun and Deno are on PATH (the plugin runtime tests need both)
 	@command -v bun >/dev/null 2>&1 || { \
 	  echo "bun not found; install with: brew install bun (or https://bun.sh)" >&2; \
@@ -190,7 +224,7 @@ runtime-tools: ## Verify Bun and Deno are on PATH (the plugin runtime tests need
 plugin-runtimes: runtime-tools plugin-fixtures ## Plugin host and CLI tests under Bun and Deno (no skipping)
 	MJMX_REQUIRE_RUNTIMES=1 $(CARGO) test -p mjmx-plugin-host -p mjmx-cli -- bun deno
 
-preflight: lint test napi-test wasm-test plugin-test plugin-runtimes ## Full local gate — run before every push
+preflight: lint release-check test napi-test wasm-test plugin-test plugin-runtimes ## Full local gate — run before every push
 	@echo "preflight: all checks passed"
 
 coverage: ## Per-crate line coverage report (needs `cargo install cargo-llvm-cov`)
