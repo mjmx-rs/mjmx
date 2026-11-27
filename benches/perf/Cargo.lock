@@ -157,10 +157,12 @@ dependencies = [
 name = "mjmx-codegen"
 version = "0.1.1"
 dependencies = [
+ "mjmx-allocator",
  "mjmx-ast",
  "mjmx-css-inline",
  "mjmx-diagnostics",
  "mjmx-minifier",
+ "mjmx-parser",
  "mjmx-semantic",
  "mjmx-sourcemap",
  "mjmx-span",
